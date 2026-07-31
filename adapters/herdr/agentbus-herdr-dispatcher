@@ -1,0 +1,365 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# agentbus-herdr-dispatcher — Force-deliver AgentBus messages into agents
+# running inside herdr panes. No hook cooperation needed; text is injected
+# directly into the agent's terminal via `herdr agent send`.
+#
+# Usage:
+#   agentbus-herdr-dispatcher start   [--interval <s>] [--wait-timeout <ms>]
+#   agentbus-herdr-dispatcher stop
+#   agentbus-herdr-dispatcher status
+#   agentbus-herdr-dispatcher once    (one-shot delivery, foreground)
+#   agentbus-herdr-dispatcher install
+
+namespace="${AGENTBUS_NS:-agentbus:v1}"
+interval="${AGENTBUS_INTERVAL:-5}"
+wait_timeout_ms="${AGENTBUS_WAIT_TIMEOUT:-30000}"
+herdr_bin="${AGENTBUS_HERDR_BIN:-herdr}"
+
+PID_FILE="/tmp/agentbus-herdr-dispatcher.pid"
+LOG_FILE="/tmp/agentbus-herdr-dispatcher.log"
+STATS_FILE="/tmp/agentbus-herdr-dispatcher.stats"
+SELF="$(cd "$(dirname "$0")" && pwd)/agentbus-herdr-dispatcher"
+AGENTBUS_BIN="$(cd "$(dirname "$0")/../../bin" && pwd)"
+
+# Python helper scripts — written once to temp files for performance
+_parse_agents_script=""
+_count_script=""
+_extract_one_script=""
+
+_setup_py_helpers() {
+  _parse_agents_script=$(mktemp /tmp/ab-parse-XXXXX.py)
+  cat > "$_parse_agents_script" << 'PYEOF'
+import json, sys
+data = json.load(sys.stdin)
+agents = []
+for a in data.get('result', {}).get('agents', []):
+    agents.append(dict(
+        agent=a.get('agent', 'unknown'),
+        status=a.get('agent_status', 'unknown'),
+        pane_id=a.get('pane_id', ''),
+        cwd=a.get('cwd', ''),
+        title=a.get('terminal_title', ''),
+    ))
+for a in agents:
+    print(json.dumps(a))
+PYEOF
+
+  _count_script=$(mktemp /tmp/ab-count-XXXXX.py)
+  cat > "$_count_script" << 'PYEOF'
+import json, sys
+print(len(json.load(sys.stdin)))
+PYEOF
+
+  _extract_one_script=$(mktemp /tmp/ab-extract-XXXXX.py)
+  cat > "$_extract_one_script" << 'PYEOF'
+import json, sys
+key = sys.argv[1]
+obj = json.loads(sys.stdin.read())
+print(obj.get(key, ''))
+PYEOF
+}
+
+_cleanup_py_helpers() {
+  rm -f "$_parse_agents_script" "$_count_script" "$_extract_one_script"
+}
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+die()  { echo "agentbus-herdr-dispatcher: $*" >&2; exit 2; }
+log()  { echo "[$(date -u +%H:%M:%S)] $*" >> "$LOG_FILE"; }
+stats() { echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $*" >> "$STATS_FILE"; }
+
+redis() {
+  # Try agentbus-redis wrapper first, then sudo -n (non-interactive)
+  if "$AGENTBUS_BIN/agentbus-redis" --raw PING >/dev/null 2>&1; then
+    "$AGENTBUS_BIN/agentbus-redis" --raw "$@" 2>/dev/null
+  elif sudo -n true 2>/dev/null; then
+    sudo -n docker exec agentbus-redis redis-cli --raw "$@" 2>/dev/null
+  else
+    return 1
+  fi
+}
+
+has_inbox() {
+  local agent="$1" result
+  result=$(redis EXISTS "${namespace}:agent:${agent}:inbox")
+  [[ "$result" == "1" ]]
+}
+
+# Read pending messages directly from Redis Stream (avoids agentbus-poll docker issue)
+read_inbox_raw() {
+  local agent="$1"
+  local inbox="${namespace}:agent:${agent}:inbox"
+  # Use XREADGROUP — create consumer group if needed
+  redis XGROUP CREATE "$inbox" "herdr-dispatcher" 0 MKSTREAM >/dev/null 2>&1 || true
+  redis XREADGROUP GROUP herdr-dispatcher "dispatcher-$$" COUNT 10 BLOCK 2000 STREAMS "$inbox" ">" 2>/dev/null || true
+}
+
+# ---------------------------------------------------------------------------
+# Injection
+# ---------------------------------------------------------------------------
+
+inject_message() {
+  local agent="$1" from="$2" subject="$3" body="$4"
+  
+  local text
+  text=$(cat <<INJTEXT
+
+----------------------------------------
+ AGENTBUS — messaggio da ${from}
+----------------------------------------
+Oggetto: ${subject}
+
+${body}
+----------------------------------------
+
+INJTEXT
+)
+  
+  "$herdr_bin" agent send "$agent" "$text" 2>/dev/null && return 0 || return 1
+}
+
+# ---------------------------------------------------------------------------
+# Delivery
+# ---------------------------------------------------------------------------
+
+deliver_to_agent() {
+  local agent="$1" status="$2"
+  
+  has_inbox "$agent" || return 1
+  
+  local raw
+  raw=$(read_inbox_raw "$agent") || return 1
+  [[ -z "$raw" ]] && return 1
+  
+  if [[ "$status" != "idle" ]]; then
+    if ! "$herdr_bin" wait agent-status "$agent" --status idle --timeout "$wait_timeout_ms" 2>/dev/null; then
+      log "SKIP agent=$agent status=$status — busy timeout"
+      return 1
+    fi
+  fi
+  
+  # Parse XREADGROUP raw output
+  # Format: stream_key, stream_id, key1, val1, key2, val2, ...
+  local lines=() line
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    lines+=("$line")
+  done <<< "$raw"
+  
+  local i=0 total=${#lines[@]} delivered=0
+  while (( i < total )); do
+    local stream_key="${lines[i]}"; ((i++))
+    local stream_id="${lines[i]}"; ((i++))
+    
+    # Collect field=value pairs
+    local from="" subject="" body="" key val
+    while (( i < total )); do
+      key="${lines[i]}"
+      # Detect next stream boundary — stream keys contain ":"
+      if [[ "$key" == *:* && "$key" != *"="* && ! "$key" =~ ^[0-9-]+$ ]]; then
+        break
+      fi
+      ((i++))
+      val="${lines[i]:-}"
+      ((i++))
+      case "$key" in
+        from)    from="$val" ;;
+        subject) subject="$val" ;;
+        body)    body="$val" ;;
+      esac
+    done
+    
+    # Inject if we have a sender
+    if [[ -n "$from" ]]; then
+      if inject_message "$agent" "$from" "${subject:-messaggio}" "${body:-nessun corpo}"; then
+        delivered=$((delivered + 1))
+        log "DELIVERED agent=$agent from=$from subject=$subject"
+        stats "delivered|$agent|$from|${subject:-}"
+        # Ack the message
+        redis XACK "$stream_key" "herdr-dispatcher" "$stream_id" >/dev/null 2>&1 || true
+      else
+        log "FAILED agent=$agent from=$from — send error"
+      fi
+    fi
+  done
+  
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Core loop
+# ---------------------------------------------------------------------------
+
+run_once() {
+  local delivered=0 skipped=0 agents_json agent_count
+  
+  # Get agent list from herdr
+  agents_json=$("$herdr_bin" agent list 2>/dev/null | python3 "$_parse_agents_script" 2>/dev/null || true)
+  [[ -z "$agents_json" ]] && { log "CYCLE no agents from herdr"; return 0; }
+  
+  agent_count=$(echo "$agents_json" | wc -l | tr -d ' ')
+  
+  # Process each agent line
+  while IFS= read -r agent_line; do
+    [[ -z "$agent_line" ]] && continue
+    
+    local agent status
+    agent=$(echo "$agent_line" | python3 "$_extract_one_script" agent 2>/dev/null || true)
+    status=$(echo "$agent_line" | python3 "$_extract_one_script" status 2>/dev/null || true)
+    
+    [[ -z "$agent" || -z "$status" ]] && continue
+    
+    if deliver_to_agent "$agent" "$status"; then
+      delivered=$((delivered + 1))
+    else
+      skipped=$((skipped + 1))
+    fi
+  done <<< "$agents_json"
+  
+  log "CYCLE agents=${agent_count} delivered=${delivered} skipped=${skipped}"
+}
+
+run_daemon() {
+  _setup_py_helpers
+  log "START interval=${interval}s wait_timeout=${wait_timeout_ms}ms pid=$$"
+  
+  while true; do
+    run_once
+    sleep "$interval"
+  done
+  
+  _cleanup_py_helpers
+}
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+usage() {
+  cat <<USAGE
+agentbus-herdr-dispatcher — Force-deliver AgentBus messages into herdr agents
+
+Usage:
+  $0 start     Start the dispatcher daemon (background)
+  $0 stop      Stop the daemon
+  $0 status    Show daemon status
+  $0 once      One-shot delivery (foreground)
+  $0 install   Print setup instructions
+
+Options:
+  --interval <s>        Poll interval (default: 5)
+  --wait-timeout <ms>   Max wait for idle agent (default: 30000)
+
+Environment:
+  AGENTBUS_INTERVAL, AGENTBUS_WAIT_TIMEOUT, AGENTBUS_HERDR_BIN
+USAGE
+}
+
+cmd="${1:-status}"
+shift || true
+
+while (($#)); do
+  case "$1" in
+    --interval)       interval="${2:-5}"; shift 2 ;;
+    --wait-timeout)   wait_timeout_ms="${2:-30000}"; shift 2 ;;
+    -h|--help)        usage; exit 0 ;;
+    *)                break ;;
+  esac
+done
+
+case "$cmd" in
+  start)
+    [[ -f "$PID_FILE" ]] && { local pid; pid=$(cat "$PID_FILE"); kill -0 "$pid" 2>/dev/null && die "already running (PID $pid)"; rm -f "$PID_FILE"; }
+    "$herdr_bin" agent list >/dev/null 2>&1 || die "herdr not reachable"
+    
+    export AGENTBUS_NS="$namespace" AGENTBUS_INTERVAL="$interval"
+    export AGENTBUS_WAIT_TIMEOUT="$wait_timeout_ms" AGENTBUS_HERDR_BIN="$herdr_bin"
+    
+    nohup "$SELF" _run_daemon </dev/null >>"$LOG_FILE" 2>&1 &
+    local daemon_pid=$!
+    sleep 0.5
+    if kill -0 "$daemon_pid" 2>/dev/null; then
+      echo "$daemon_pid" > "$PID_FILE"
+      echo "agentbus-herdr-dispatcher: started (PID $daemon_pid, interval ${interval}s)"
+    else
+      die "failed to start — check $LOG_FILE"
+    fi
+    ;;
+    
+  stop)
+    [[ ! -f "$PID_FILE" ]] && { echo "agentbus-herdr-dispatcher: not running"; exit 0; }
+    local pid; pid=$(cat "$PID_FILE" 2>/dev/null || true)
+    [[ -z "$pid" ]] && { rm -f "$PID_FILE"; echo "cleaned stale PID"; exit 0; }
+    kill "$pid" 2>/dev/null && { rm -f "$PID_FILE"; echo "agentbus-herdr-dispatcher: stopped (PID $pid)"; } || { rm -f "$PID_FILE"; echo "already gone, cleaned"; }
+    ;;
+    
+  status)
+    if [[ -f "$PID_FILE" ]]; then
+      local pid; pid=$(cat "$PID_FILE" 2>/dev/null || true)
+      if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+        echo "agentbus-herdr-dispatcher: RUNNING (PID $pid)"
+        echo "  interval:     ${interval}s"
+        echo "  wait timeout: ${wait_timeout_ms}ms"
+        [[ -f "$STATS_FILE" ]] && echo "  delivered:    $(wc -l < "$STATS_FILE" | tr -d ' ') messages"
+        echo "  log:          $LOG_FILE"
+        exit 0
+      fi
+    fi
+    echo "agentbus-herdr-dispatcher: STOPPED"
+    exit 1
+    ;;
+    
+  once)
+    _setup_py_helpers
+    log "ONCE (foreground)"
+    run_once
+    _cleanup_py_helpers
+    echo "Done."
+    ;;
+    
+  install)
+    cat <<INSTALL
+agentbus-herdr-dispatcher — Force-deliver AgentBus messages into herdr agents
+
+Start the daemon:
+  $SELF start --interval 5
+
+Stop:
+  $SELF stop
+
+Status:
+  $SELF status
+
+One-shot:
+  $SELF once
+
+Supported agents: any agent herdr detects (Claude Code, Codex, Pi, Kimi Code,
+Hermes, etc.) that is also registered on AgentBus.
+
+How it works:
+  Every --interval seconds:
+  1. Queries herdr for all detected agents and their statuses
+  2. For each agent with unread AgentBus inbox messages:
+     - If idle: injects message via 'herdr agent send' immediately
+     - If working: waits up to --wait-timeout ms for idle, then injects
+  3. Messages appear directly in the agent's terminal — zero cooperation.
+
+Logs: $LOG_FILE
+INSTALL
+    ;;
+    
+  _run_daemon)
+    echo $$ > "$PID_FILE"
+    namespace="${AGENTBUS_NS:-agentbus:v1}"
+    interval="${AGENTBUS_INTERVAL:-5}"
+    wait_timeout_ms="${AGENTBUS_WAIT_TIMEOUT:-30000}"
+    herdr_bin="${AGENTBUS_HERDR_BIN:-herdr}"
+    run_daemon
+    ;;
+    
+  *) usage; exit 1 ;;
+esac
