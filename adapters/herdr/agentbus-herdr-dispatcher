@@ -26,11 +26,14 @@ AGENTBUS_BIN="$(cd "$(dirname "$0")/../../bin" && pwd)"
 
 # Python helper scripts — written once to temp files for performance
 _parse_agents_script=""
+_parse_messages_script=""
 _count_script=""
 _extract_one_script=""
 
 _setup_py_helpers() {
-  _parse_agents_script=$(mktemp /tmp/ab-parse-XXXXX.py)
+  # BSD mktemp non sostituisce le X se non sono in coda: con il suffisso .py
+  # creava sempre il file letterale ab-parse-XXXXX.py e al secondo avvio falliva.
+  _parse_agents_script="${_RT}.parse.$$.py"
   cat > "$_parse_agents_script" << 'PYEOF'
 import json, sys
 data = json.load(sys.stdin)
@@ -47,13 +50,54 @@ for a in agents:
     print(json.dumps(a))
 PYEOF
 
-  _count_script=$(mktemp /tmp/ab-count-XXXXX.py)
+  # Legge l'output --json di XREADGROUP ed emette una riga per messaggio:
+  # <stream>\t<id>\t<from>\t<subject>\t<body in base64>.
+  # Il body va in base64 perche' e' multiriga e passerebbe altrimenti per piu'
+  # record nel "while read" del chiamante.
+  _parse_messages_script="${_RT}.messages.$$.py"
+  cat > "$_parse_messages_script" << 'PYEOF'
+import base64, json, sys
+
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+
+def entries(payload):
+    # Redis 7+: {stream: [[id, [k, v, ...]], ...]} — Redis 6: [[stream, [...]], ...]
+    if isinstance(payload, dict):
+        return payload.items()
+    out = []
+    for item in payload or []:
+        if isinstance(item, list) and len(item) == 2:
+            out.append((item[0], item[1]))
+    return out
+
+for stream, messages in entries(data):
+    for msg in messages or []:
+        if not isinstance(msg, list) or len(msg) != 2:
+            continue
+        msg_id, flat = msg
+        fields = {}
+        for i in range(0, len(flat) - 1, 2):
+            fields[flat[i]] = flat[i + 1]
+        body = fields.get('body') or fields.get('text') or ''
+        print('\t'.join([
+            stream,
+            msg_id,
+            fields.get('from', ''),
+            (fields.get('subject', '') or 'messaggio').replace('\t', ' ').replace('\n', ' '),
+            base64.b64encode(body.encode('utf-8')).decode('ascii'),
+        ]))
+PYEOF
+
+  _count_script="${_RT}.count.$$.py"
   cat > "$_count_script" << 'PYEOF'
 import json, sys
 print(len(json.load(sys.stdin)))
 PYEOF
 
-  _extract_one_script=$(mktemp /tmp/ab-extract-XXXXX.py)
+  _extract_one_script="${_RT}.extract.$$.py"
   cat > "$_extract_one_script" << 'PYEOF'
 import json, sys
 key = sys.argv[1]
@@ -63,7 +107,7 @@ PYEOF
 }
 
 _cleanup_py_helpers() {
-  rm -f "$_parse_agents_script" "$_count_script" "$_extract_one_script"
+  rm -f "$_parse_agents_script" "$_parse_messages_script" "$_count_script" "$_extract_one_script"
 }
 
 # ---------------------------------------------------------------------------
@@ -74,11 +118,15 @@ log()  { echo "[$(date -u +%H:%M:%S)] $*" >> "$LOG_FILE"; }
 stats() { echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $*" >> "$STATS_FILE"; }
 
 redis() {
-  # Try agentbus-redis wrapper first, then sudo -n (non-interactive)
-  if "$AGENTBUS_BIN/agentbus-redis" --raw PING >/dev/null 2>&1; then
-    "$AGENTBUS_BIN/agentbus-redis" --raw "$@" 2>/dev/null
-  elif sudo -n true 2>/dev/null; then
-    sudo -n docker exec agentbus-redis redis-cli --raw "$@" 2>/dev/null
+  # Try agentbus-redis wrapper first, then sudo -n (non-interactive).
+  # </dev/null su ogni chiamata: sotto c'e' "docker exec -i", che consuma lo stdin
+  # ereditato. run_once itera con "while read" su <<< "$agents_json": senza questa
+  # redirezione la prima chiamata redis si mangiava le righe degli agenti
+  # successivi e veniva processato solo il primo agente della lista.
+  if "$AGENTBUS_BIN/agentbus-redis" --raw PING >/dev/null 2>&1 </dev/null; then
+    "$AGENTBUS_BIN/agentbus-redis" --raw "$@" 2>/dev/null </dev/null
+  elif sudo -n true 2>/dev/null </dev/null; then
+    sudo -n docker exec agentbus-redis redis-cli --raw "$@" 2>/dev/null </dev/null
   else
     return 1
   fi
@@ -90,13 +138,74 @@ has_inbox() {
   [[ "$result" == "1" ]]
 }
 
-# Read pending messages directly from Redis Stream (avoids agentbus-poll docker issue)
+# herdr names an agent with the bare pane name ("pi"), AgentBus with the fully
+# qualified id ("pi@aol_ko3"). Without this mapping every lookup hits a
+# non-existent inbox and nothing is ever delivered.
+# Exact id first, then "<name>@<progetto>" dove progetto e' il basename della cwd
+# del pane: lo stesso nome puo' avere piu' inbox (pi@aol_ko3, pi@agentbus,
+# pi@infra-onprem) e senza la cwd si sceglierebbe a caso il progetto sbagliato.
+resolve_inbox_id() {
+  local agent="$1" project="${2:-}" keys line id matches=()
+
+  # Prima l'id qualificato col progetto del pane, poi l'id nudo. L'ordine conta:
+  # esistono ENTRAMBI (agent:pi:inbox e agent:pi@aol_ko3:inbox hanno messaggi
+  # veri) e l'inbox nuda raccoglie posta di altri progetti, che iniettata in
+  # questo pane sarebbe solo rumore fuori contesto.
+  if [[ -n "$project" ]] && has_inbox "${agent}@${project}"; then
+    echo "${agent}@${project}"
+    return 0
+  fi
+
+  if has_inbox "$agent"; then
+    echo "$agent"
+    return 0
+  fi
+
+  keys=$(redis KEYS "${namespace}:agent:${agent}@*:inbox") || return 1
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    id="${line#${namespace}:agent:}"
+    id="${id%:inbox}"
+    matches+=("$id")
+  done <<< "$keys"
+
+  if (( ${#matches[@]} == 0 )); then
+    return 1
+  fi
+  if (( ${#matches[@]} > 1 )); then
+    # Senza progetto non si puo' scegliere: meglio non consegnare che consegnare
+    # il messaggio di un altro progetto nel pane sbagliato.
+    log "AMBIGUOUS agent=$agent project='${project}' candidates=${matches[*]} — nessuna consegna"
+    return 1
+  fi
+  echo "${matches[0]}"
+  return 0
+}
+
+redis_json() {
+  if "$AGENTBUS_BIN/agentbus-redis" --json PING >/dev/null 2>&1 </dev/null; then
+    "$AGENTBUS_BIN/agentbus-redis" --json "$@" 2>/dev/null </dev/null
+  elif sudo -n true 2>/dev/null </dev/null; then
+    sudo -n docker exec agentbus-redis redis-cli --json "$@" 2>/dev/null </dev/null
+  else
+    return 1
+  fi
+}
+
+# Read pending messages directly from Redis Stream (avoids agentbus-poll docker issue).
+# --json e non --raw: i body sono multiriga, e l'output riga-per-riga di --raw non e'
+# ricostruibile (un body di 20 righe diventa 20 elementi indistinguibili dai campi).
 read_inbox_raw() {
   local agent="$1"
   local inbox="${namespace}:agent:${agent}:inbox"
-  # Use XREADGROUP — create consumer group if needed
-  redis XGROUP CREATE "$inbox" "herdr-dispatcher" 0 MKSTREAM >/dev/null 2>&1 || true
-  redis XREADGROUP GROUP herdr-dispatcher "dispatcher-$$" COUNT 10 BLOCK 2000 STREAMS "$inbox" ">" 2>/dev/null || true
+  # Use XREADGROUP — create consumer group if needed.
+  # Il gruppo nasce da "$" e non da 0: alla prima creazione l'inbox contiene lo
+  # storico (26 messaggi su pi@aol_ko3), che verrebbe iniettato tutto insieme.
+  # Niente MKSTREAM: creerebbe inbox fantasma per ogni nome di pane herdr
+  # (agent:pi:inbox, agent:claude:inbox), che poi il resolver scambia per inbox
+  # vere. Il gruppo si crea solo su stream gia' esistenti.
+  redis XGROUP CREATE "$inbox" "herdr-dispatcher" '$' >/dev/null 2>&1 || true
+  redis_json XREADGROUP GROUP herdr-dispatcher "dispatcher-$$" COUNT 10 BLOCK 2000 STREAMS "$inbox" ">" 2>/dev/null || true
 }
 
 # ---------------------------------------------------------------------------
@@ -120,7 +229,15 @@ ${body}
 INJTEXT
 )
   
-  "$herdr_bin" agent send "$agent" "$text" 2>/dev/null && return 0 || return 1
+  # Il target di herdr e' il PANE ID (w1:p4): il campo "agent" della agent list e'
+  # il KIND (pi, claude, codex...), e passarlo come target da agent_not_found.
+  # Il comando e' "agent prompt", non "agent send" (che non esiste).
+  # Gli errori tornano come JSON con rc=0, quindi si controlla il payload.
+  local out
+  out=$("$herdr_bin" agent prompt "$agent" "$text" 2>/dev/null </dev/null || true)
+  [[ "$out" == *'"error"'* ]] && return 1
+  [[ -z "$out" ]] && return 1
+  return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -128,66 +245,61 @@ INJTEXT
 # ---------------------------------------------------------------------------
 
 deliver_to_agent() {
-  local agent="$1" status="$2"
-  
-  has_inbox "$agent" || return 1
-  
-  local raw
-  raw=$(read_inbox_raw "$agent") || return 1
-  [[ -z "$raw" ]] && return 1
-  
+  local kind="$1" target="$2" status="$3" cwd="${4:-}"
+
+  # Tre identificatori diversi per la stessa entita', da non confondere:
+  #   $kind    "pi"        campo agent della agent list = TIPO di agente
+  #   $target  "w1:p4"     pane id = unico target accettato dai comandi herdr
+  #   $inbox_id "pi@aol_ko3"  id AgentBus = chiave dello stream Redis
+  local inbox_id
+  inbox_id=$(resolve_inbox_id "$kind" "$(basename "${cwd:-/}")") || {
+    [[ -n "${AGENTBUS_DEBUG:-}" ]] && log "NOINBOX kind=$kind target=$target cwd=$cwd"
+    return 1
+  }
+  [[ -n "${AGENTBUS_DEBUG:-}" ]] && log "INBOX kind=$kind target=$target id=$inbox_id"
+
+  local agent="$target"
+
+  # L'attesa dell'idle viene PRIMA della lettura: XREADGROUP con ">" sposta il
+  # messaggio nella pending list del consumer, quindi leggere e poi rinunciare
+  # perche' l'agente e' occupato lo renderebbe irrecuperabile ai cicli successivi.
   if [[ "$status" != "idle" ]]; then
-    if ! "$herdr_bin" wait agent-status "$agent" --status idle --timeout "$wait_timeout_ms" 2>/dev/null; then
+    # </dev/null obbligatorio: run_once itera con "while read" su <<< "$agents_json"
+    # e herdr consuma lo stdin, mangiandosi le righe degli agenti successivi
+    # (per questo veniva processato solo il primo agente della lista).
+    local wait_out
+    wait_out=$("$herdr_bin" agent wait "$agent" --until idle --timeout "$wait_timeout_ms" 2>/dev/null </dev/null || true)
+    if [[ -z "$wait_out" || "$wait_out" == *'"error"'* ]]; then
       log "SKIP agent=$agent status=$status — busy timeout"
       return 1
     fi
   fi
-  
-  # Parse XREADGROUP raw output
-  # Format: stream_key, stream_id, key1, val1, key2, val2, ...
-  local lines=() line
-  while IFS= read -r line; do
-    [[ -z "$line" ]] && continue
-    lines+=("$line")
-  done <<< "$raw"
-  
-  local i=0 total=${#lines[@]} delivered=0
-  while (( i < total )); do
-    local stream_key="${lines[i]}"; ((i++))
-    local stream_id="${lines[i]}"; ((i++))
-    
-    # Collect field=value pairs
-    local from="" subject="" body="" key val
-    while (( i < total )); do
-      key="${lines[i]}"
-      # Detect next stream boundary — stream keys contain ":"
-      if [[ "$key" == *:* && "$key" != *"="* && ! "$key" =~ ^[0-9-]+$ ]]; then
-        break
-      fi
-      ((i++))
-      val="${lines[i]:-}"
-      ((i++))
-      case "$key" in
-        from)    from="$val" ;;
-        subject) subject="$val" ;;
-        body)    body="$val" ;;
-      esac
-    done
-    
-    # Inject if we have a sender
-    if [[ -n "$from" ]]; then
-      if inject_message "$agent" "$from" "${subject:-messaggio}" "${body:-nessun corpo}"; then
-        delivered=$((delivered + 1))
-        log "DELIVERED agent=$agent from=$from subject=$subject"
-        stats "delivered|$agent|$from|${subject:-}"
-        # Ack the message
-        redis XACK "$stream_key" "herdr-dispatcher" "$stream_id" >/dev/null 2>&1 || true
-      else
-        log "FAILED agent=$agent from=$from — send error"
-      fi
+
+  local raw
+  raw=$(read_inbox_raw "$inbox_id") || return 1
+  [[ -n "${AGENTBUS_DEBUG:-}" ]] && log "READ agent=$agent id=$inbox_id bytes=${#raw}"
+  [[ -z "$raw" ]] && return 1
+
+
+  # Una riga per messaggio: stream, id, from, subject, body in base64.
+  local parsed
+  parsed=$(echo "$raw" | python3 "$_parse_messages_script" 2>/dev/null || true)
+  [[ -z "$parsed" ]] && return 1
+
+  local msg_line stream_key stream_id from subject body_b64 body
+  while IFS=$'\t' read -r stream_key stream_id from subject body_b64; do
+    [[ -z "$from" ]] && continue
+    body=$(echo "$body_b64" | base64 -d 2>/dev/null || echo '')
+
+    if inject_message "$agent" "$from" "${subject:-messaggio}" "${body:-nessun corpo}"; then
+      log "DELIVERED agent=$agent from=$from subject=$subject"
+      stats "delivered|$agent|$from|${subject:-}"
+      redis XACK "$stream_key" "herdr-dispatcher" "$stream_id" >/dev/null 2>&1 || true
+    else
+      log "FAILED agent=$agent from=$from — send error"
     fi
-  done
-  
+  done <<< "$parsed"
+
   return 0
 }
 
@@ -208,13 +320,16 @@ run_once() {
   while IFS= read -r agent_line; do
     [[ -z "$agent_line" ]] && continue
     
-    local agent status
+    local agent status cwd pane
     agent=$(echo "$agent_line" | python3 "$_extract_one_script" agent 2>/dev/null || true)
     status=$(echo "$agent_line" | python3 "$_extract_one_script" status 2>/dev/null || true)
-    
-    [[ -z "$agent" || -z "$status" ]] && continue
-    
-    if deliver_to_agent "$agent" "$status"; then
+    cwd=$(echo "$agent_line" | python3 "$_extract_one_script" cwd 2>/dev/null || true)
+    pane=$(echo "$agent_line" | python3 "$_extract_one_script" pane_id 2>/dev/null || true)
+
+    [[ -z "$agent" || -z "$status" || -z "$pane" ]] && continue
+    [[ -n "${AGENTBUS_DEBUG:-}" ]] && log "AGENT $agent pane=$pane status=$status cwd=$cwd"
+
+    if deliver_to_agent "$agent" "$pane" "$status" "$cwd"; then
       delivered=$((delivered + 1))
     else
       skipped=$((skipped + 1))
