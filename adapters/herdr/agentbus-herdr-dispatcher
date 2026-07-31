@@ -17,9 +17,10 @@ interval="${AGENTBUS_INTERVAL:-5}"
 wait_timeout_ms="${AGENTBUS_WAIT_TIMEOUT:-30000}"
 herdr_bin="${AGENTBUS_HERDR_BIN:-herdr}"
 
-PID_FILE="/tmp/agentbus-herdr-dispatcher.pid"
-LOG_FILE="/tmp/agentbus-herdr-dispatcher.log"
-STATS_FILE="/tmp/agentbus-herdr-dispatcher.stats"
+_RT="${TMPDIR:-/tmp}/agentbus-herdr-dispatcher.$(id -un)"
+PID_FILE="${_RT}.pid"
+LOG_FILE="${_RT}.log"
+STATS_FILE="${_RT}.stats"
 SELF="$(cd "$(dirname "$0")" && pwd)/agentbus-herdr-dispatcher"
 AGENTBUS_BIN="$(cd "$(dirname "$0")/../../bin" && pwd)"
 
@@ -273,14 +274,14 @@ done
 
 case "$cmd" in
   start)
-    [[ -f "$PID_FILE" ]] && { local pid; pid=$(cat "$PID_FILE"); kill -0 "$pid" 2>/dev/null && die "already running (PID $pid)"; rm -f "$PID_FILE"; }
+    [[ -f "$PID_FILE" ]] && { pid=$(cat "$PID_FILE"); kill -0 "$pid" 2>/dev/null && die "already running (PID $pid)"; rm -f "$PID_FILE"; }
     "$herdr_bin" agent list >/dev/null 2>&1 || die "herdr not reachable"
     
     export AGENTBUS_NS="$namespace" AGENTBUS_INTERVAL="$interval"
     export AGENTBUS_WAIT_TIMEOUT="$wait_timeout_ms" AGENTBUS_HERDR_BIN="$herdr_bin"
     
     nohup "$SELF" _run_daemon </dev/null >>"$LOG_FILE" 2>&1 &
-    local daemon_pid=$!
+    daemon_pid=$!
     sleep 0.5
     if kill -0 "$daemon_pid" 2>/dev/null; then
       echo "$daemon_pid" > "$PID_FILE"
@@ -292,14 +293,14 @@ case "$cmd" in
     
   stop)
     [[ ! -f "$PID_FILE" ]] && { echo "agentbus-herdr-dispatcher: not running"; exit 0; }
-    local pid; pid=$(cat "$PID_FILE" 2>/dev/null || true)
+    pid=$(cat "$PID_FILE" 2>/dev/null || true)
     [[ -z "$pid" ]] && { rm -f "$PID_FILE"; echo "cleaned stale PID"; exit 0; }
     kill "$pid" 2>/dev/null && { rm -f "$PID_FILE"; echo "agentbus-herdr-dispatcher: stopped (PID $pid)"; } || { rm -f "$PID_FILE"; echo "already gone, cleaned"; }
     ;;
     
   status)
     if [[ -f "$PID_FILE" ]]; then
-      local pid; pid=$(cat "$PID_FILE" 2>/dev/null || true)
+      pid=$(cat "$PID_FILE" 2>/dev/null || true)
       if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
         echo "agentbus-herdr-dispatcher: RUNNING (PID $pid)"
         echo "  interval:     ${interval}s"
