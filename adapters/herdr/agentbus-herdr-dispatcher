@@ -205,7 +205,34 @@ read_inbox_raw() {
   # (agent:pi:inbox, agent:claude:inbox), che poi il resolver scambia per inbox
   # vere. Il gruppo si crea solo su stream gia' esistenti.
   redis XGROUP CREATE "$inbox" "herdr-dispatcher" '$' >/dev/null 2>&1 || true
-  redis_json XREADGROUP GROUP herdr-dispatcher "dispatcher-$$" COUNT 10 BLOCK 2000 STREAMS "$inbox" ">" 2>/dev/null || true
+  # Recupero dei pending scaduti (iniezione fallita nei cicli precedenti):
+  # XAUTOCLAIM li riassegna a questo consumer cosi' la lettura con "0" li
+  # ritrova e li ritenta. Senza questo, un messaggio con herdr
+  # momentaneamente irraggiungibile restava pending per sempre (XREADGROUP
+  # con ">" non rilegge i pending).
+  redis XAUTOCLAIM "$inbox" "herdr-dispatcher" "dispatcher-$$" 30000 "0-0" COUNT 10 >/dev/null 2>&1 || true
+  # Due letture: "0" = pending del consumer (recupero), ">" = nuovi. Unite in
+  # un solo JSON perche' il parser del chiamante processa un documento unico.
+  local p n
+  p=$(redis_json XREADGROUP GROUP herdr-dispatcher "dispatcher-$$" COUNT 10 STREAMS "$inbox" "0" 2>/dev/null || true)
+  n=$(redis_json XREADGROUP GROUP herdr-dispatcher "dispatcher-$$" COUNT 10 BLOCK 2000 STREAMS "$inbox" ">" 2>/dev/null || true)
+  { echo "$p"; echo "$n"; } | python3 -c '
+import json, sys
+merged = {}
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        d = json.loads(line)
+    except Exception:
+        continue
+    if not isinstance(d, dict):
+        continue
+    for stream, msgs in d.items():
+        merged.setdefault(stream, []).extend(msgs or [])
+print(json.dumps(merged))
+' 2>/dev/null || true
 }
 
 # ---------------------------------------------------------------------------
@@ -231,12 +258,38 @@ INJTEXT
   
   # Il target di herdr e' il PANE ID (w1:p4): il campo "agent" della agent list e'
   # il KIND (pi, claude, codex...), e passarlo come target da agent_not_found.
-  # Il comando e' "agent prompt", non "agent send" (che non esiste).
   # Gli errori tornano come JSON con rc=0, quindi si controlla il payload.
   local out
   out=$("$herdr_bin" agent prompt "$agent" "$text" 2>/dev/null </dev/null || true)
   [[ "$out" == *'"error"'* ]] && return 1
   [[ -z "$out" ]] && return 1
+  # herdr agent prompt inietta il testo nella input box ma NON preme Invio:
+  # senza un send-keys Enter il prompt resta in attesa di submit manuale.
+  # La pausa e' obbligatoria: il server logga prompt->ok in ~10ms e il testo
+  # viene scritto nel terminale in modo asincrono; un Enter immediato (8ms)
+  # arriva PRIMA del testo e si perde (misurato sul campo). Si aspetta che il
+  # testo sia a video, poi si preme Enter per consegnare davvero il messaggio.
+  #
+  # Il delay FISSO di 1s basta per prompt corti ma NON per quelli lunghi:
+  # misurato con hermes (test incrociato del 2026-08-01): un payload di ~2.5KB
+  # iniettato con sleep 1s resta nell'input box e richiede un SECONDO Enter
+  # dopo ~5s per essere consegnato. Il delay scala con la lunghezza del testo
+  # (1s base + 1s ogni 2KB, tetto 10s) e si aggiunge un secondo Enter di
+  # backup: se il primo Enter si e' perso (render lento o agente busy) il testo
+  # e' ancora nell'input box e il secondo lo consegna; se il primo e' andato a
+  # buon fine il testo non c'e' piu' e il secondo Enter va a vuoto (innocuo).
+  local delay="${AGENTBUS_ENTER_DELAY:-1}"
+  local scaled=$(( ${#text} / 2000 ))
+  (( scaled > 10 )) && scaled=10
+  (( delay < scaled )) && delay=$scaled
+  sleep "$delay"
+  if ! "$herdr_bin" agent send-keys "$agent" Enter >/dev/null 2>&1 </dev/null; then
+    log "ENTER_FAILED agent=$agent — testo iniettato ma invio manuale richiesto"
+    return 0
+  fi
+  # Secondo Enter di backup: consegna i payload rimasti in input box.
+  sleep "${AGENTBUS_ENTER_RETRY_DELAY:-4}"
+  "$herdr_bin" agent send-keys "$agent" Enter >/dev/null 2>&1 </dev/null || true
   return 0
 }
 
@@ -260,21 +313,14 @@ deliver_to_agent() {
 
   local agent="$target"
 
-  # L'attesa dell'idle viene PRIMA della lettura: XREADGROUP con ">" sposta il
-  # messaggio nella pending list del consumer, quindi leggere e poi rinunciare
-  # perche' l'agente e' occupato lo renderebbe irrecuperabile ai cicli successivi.
-  if [[ "$status" != "idle" ]]; then
-    # </dev/null obbligatorio: run_once itera con "while read" su <<< "$agents_json"
-    # e herdr consuma lo stdin, mangiandosi le righe degli agenti successivi
-    # (per questo veniva processato solo il primo agente della lista).
-    local wait_out
-    wait_out=$("$herdr_bin" agent wait "$agent" --until idle --timeout "$wait_timeout_ms" 2>/dev/null </dev/null || true)
-    if [[ -z "$wait_out" || "$wait_out" == *'"error"'* ]]; then
-      log "SKIP agent=$agent status=$status — busy timeout"
-      return 1
-    fi
-  fi
-
+  # NESSUNA attesa di idle/done prima dell'iniezione (deciso con l'umano il
+  # 2026-08-01). Il messaggio iniettato NON interrompe l'agente: va in
+  # "steering" o nell'input box, e il meccanismo interno dell'agente decide se
+  # processarlo subito o in sequenza (hermes valuta steering vs azione
+  # sequenziale; droid/claude lo accodano nell'input box). Aspettare l'idle
+  # era controproducente: un agente che resta "working" a lungo (droid) non
+  # riceveva MAI i messaggi, e gli agenti che finiscono in "done" (hermes)
+  # andavano in busy timeout. L'iniezione avviene sempre, subito.
   local raw
   raw=$(read_inbox_raw "$inbox_id") || return 1
   [[ -n "${AGENTBUS_DEBUG:-}" ]] && log "READ agent=$agent id=$inbox_id bytes=${#raw}"
