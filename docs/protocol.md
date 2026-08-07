@@ -2,10 +2,12 @@
 
 These examples show raw Redis commands.
 
-For all manual checks, use the CLI inside the running Docker container. Do not
-use a host-installed `redis-cli` for AgentBus operations:
+For all manual checks, go through the wrapper: it resolves the active endpoint
+(declared remote or local container) and the client. Do not call `redis-cli`
+directly with a hardcoded host and port:
 
 ```sh
+bin/agentbus-redis --endpoint
 bin/agentbus-redis PING
 bin/agentbus-redis ARGREP agentbus:v1:log - + MATCH "agentbus" NOCASE WITHVALUES LIMIT 20
 ```

@@ -1,6 +1,7 @@
 # AgentBus Bootstrap
 
-AgentBus is the local continuity and coordination bus for coding agents on this machine.
+AgentBus is the continuity and coordination bus for coding agents: a shared
+Redis when one is declared, the local container otherwise.
 
 Before asking the user to restate lost context, check AgentBus.
 

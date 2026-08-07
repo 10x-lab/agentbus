@@ -16,9 +16,14 @@ There are exactly two modes, and no guessing between them:
 
 - **Declared remote.** `AGENTBUS_REDIS_URL` (or `AGENTBUS_REDIS_HOST`) set in
   the environment or in the repo `.env`. Shared between machines and agents.
-  Requires Redis >= 8.8 for the Array type.
+  Requires Redis >= 8.8 for the Array type. This repo connects to such an
+  endpoint but never provisions one: see `docs/shared-redis.md`.
 - **Local container.** Nothing declared: the `agentbus-redis` container started
   by `docker compose up -d`, on `redis://127.0.0.1:6389/0`, localhost only.
+
+On a shared endpoint, treat everything you write as readable by every other
+participant, and use a per-instance agent id (`claude@aol-api`, not `claude`):
+a bare inbox is drained by whichever instance polls first.
 
 Default namespace:
 
@@ -438,7 +443,9 @@ agentbus.extension.done
 - Do not use Redis Pub/Sub for events that must survive reconnects.
 - Do not store secrets in AgentBus events.
 - Do not change the namespace without explicit user approval.
-- Do not assume the bus is shared beyond localhost.
+- Do not assume the bus is private: on a declared remote endpoint, every
+  participant reads every event, log line, inbox, and channel.
+- Do not hardcode a host or port. Ask `bin/agentbus-redis --endpoint`.
 
 ## Minimal Startup Checklist
 

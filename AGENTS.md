@@ -4,7 +4,8 @@ AgentBus is a Redis coordination bus, either shared or machine-local.
 
 - Redis endpoint: run `bin/agentbus-redis --endpoint`. Either a declared remote
   (`AGENTBUS_REDIS_URL` in the environment or in `.env`) or the local container
-  on `redis://127.0.0.1:6389/0`. Never hardcode one in scripts or docs.
+  on `redis://127.0.0.1:6389/0`. Never hardcode one in scripts or docs. A shared
+  endpoint is joined, not provisioned from here: see `docs/shared-redis.md`.
 - Requires Redis >= 8.8 (Array type: `ARINSERT`, `ARGREP`, `ARLASTITEMS`).
 - Password: none by default; `AGENTBUS_REDIS_PASSWORD` if the remote needs one.
 - Namespace: `agentbus:v1`

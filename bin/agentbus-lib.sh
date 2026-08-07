@@ -155,8 +155,15 @@ _agentbus_resolve() {
     host=""; port=""; db=""; pass=""
 
     if [ -n "$url" ]; then
+      # No TLS support: the wrapper never passes --tls, so accepting rediss://
+      # would silently downgrade to a plaintext connection. Refuse instead.
+      case "$url" in
+        rediss://*)
+          echo "agentbus: rediss:// is not supported (no TLS in the wrapper); use redis:// on a private network, or terminate TLS outside AgentBus" >&2
+          return 1
+          ;;
+      esac
       rest="${url#redis://}"
-      rest="${rest#rediss://}"
       case "$rest" in
         */*) db="${rest##*/}"; rest="${rest%%/*}" ;;
       esac

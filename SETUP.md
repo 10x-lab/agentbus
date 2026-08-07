@@ -18,10 +18,17 @@ searchable logs, session recovery, and agent-to-agent messaging.
 Two deployments, and you pick one deliberately:
 
 - **Shared Redis**, declared with `AGENTBUS_REDIS_URL` in `.env`. Use it when
-  several machines or agents must see the same bus. Skip Steps 0 and 3 below
-  and jump to *Step 2 — Configure the environment*.
+  several machines or agents must see the same bus, **and only if the human has
+  given you a host that already exists**. This runbook does not create a shared
+  server, and neither do you: AgentBus connects to one, it does not provision
+  one. Skip Steps 0 and 3, jump to *Step 2*, and follow
+  `docs/shared-redis.md` for the acceptance checks.
 - **Local Redis in Docker** on `127.0.0.1:6389`, the default when nothing is
   declared. This runbook covers it end to end.
+
+If no shared endpoint was given to you, use the local one. Do not go looking for
+a bus on the network: there is no auto-discovery, and guessing an address is how
+two agents end up on two different buses.
 
 `bin/agentbus-redis --endpoint` always tells you which one is active.
 
@@ -62,12 +69,31 @@ If the directory already exists, `cd` into it and `git pull` instead.
 [ -f .env ] || cp .env.example .env
 ```
 
-For a **shared Redis**, declare the endpoint and stop here for this step:
+For a **shared Redis**, declare the endpoint the human gave you, then check it
+before writing anything to it:
 
 ```sh
 echo 'AGENTBUS_REDIS_URL=redis://<host>:6379/0' >> .env
 bin/agentbus-redis --endpoint
+bin/agentbus-redis PING
+bin/agentbus-redis INFO server | grep redis_version
+bin/agentbus-redis COMMAND INFO ARINSERT
 ```
+
+`--endpoint` must print `remote <host> <port> <db>`, `PING` must answer `PONG`,
+the version must be `8.8.0` or higher, and `ARINSERT` must return a command. If
+`ARINSERT` is empty the server is not Redis >= 8.8 (Valkey and Redis 7.x have no
+Array type): stop, report it to the human, and do not try to fix their server —
+it is not yours. Then continue at Step 5.
+
+Add the password if the endpoint needs one:
+
+```sh
+echo 'AGENTBUS_REDIS_PASSWORD=<password>' >> .env
+```
+
+`.env` is gitignored, so this declaration is per machine and never travels with
+the repository.
 
 For a **local Redis**, the defaults are fine (localhost port `6389`, namespace
 `agentbus:v1`). Do not change `AGENTBUS_REDIS_BIND` from `127.0.0.1` — binding to
@@ -146,6 +172,7 @@ You should see the event you just wrote. AgentBus is now live.
 Now read these files so you can use AgentBus for real work, not just setup:
 
 - `AGENTBUS_FOR_AGENTS.md` — full agent contract: events, registration, messaging.
+- `docs/shared-redis.md` — joining a shared endpoint: requirements, security, migration.
 - `docs/recovery.md` — session recovery for broken terminals and failed resume.
 - `docs/messaging.md` — agent-to-agent direct messages and project channels.
 - `docs/polling.md` — how to poll your inbox with `bin/agentbus-poll`.

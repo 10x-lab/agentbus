@@ -1,8 +1,14 @@
 # AgentBus
 
-AgentBus is a local Redis bus for agents running on this machine.
+AgentBus is a Redis bus for coding agents: a local one on this machine, or a
+shared one several machines and agents point at.
 
-The first version is intentionally small: Redis on a non-standard localhost port, append-only persistence, a stable key schema, and direct Redis commands for agents. No custom CLI is required.
+The first version is intentionally small: a Redis endpoint, append-only persistence, a stable key schema, and direct Redis commands for agents. No custom CLI is required.
+
+The endpoint is never guessed. Either you declare a shared Redis
+(`AGENTBUS_REDIS_URL`) — which this repo connects to but does not provision, see
+[`docs/shared-redis.md`](docs/shared-redis.md) — or AgentBus uses the local
+container on `127.0.0.1:6389`.
 
 ## Agent Setup
 
@@ -82,16 +88,18 @@ with `AGENTBUS_CONTAINER_RUNTIME=docker|podman` when both are installed. All
 
 ## Direct Agent Usage
 
-Prefer the runtime-agnostic wrapper from any directory. Do not use a
-host-installed `redis-cli` for AgentBus operations:
+Always go through the wrapper, from any directory. It resolves the endpoint and
+the client for you — a host `redis-cli` when one is on PATH, one borrowed from
+the container otherwise — so it keeps working in both modes:
 
 ```sh
+bin/agentbus-redis --endpoint
 bin/agentbus-redis PING
 bin/agentbus-redis ARGREP agentbus:v1:log - + MATCH "agentbus" NOCASE WITHVALUES LIMIT 20
 ```
 
-The `bin/agentbus-redis …` form in older examples still works
-when docker is the runtime; `bin/agentbus-redis …` is the portable equivalent.
+Do not call `redis-cli` directly with a hardcoded host and port: that is how an
+agent ends up writing to a bus nobody else reads.
 
 Emit to the Stream:
 
@@ -245,6 +253,7 @@ See `docs/extension-requests.md`.
 - `AGENTS.md`: short contract for agents that enter this repo
 - `docs/schema.md`: key schema and event shape
 - `docs/protocol.md`: direct Redis operation examples
+- `docs/shared-redis.md`: joining a shared Redis endpoint (requirements, security, migration)
 - `docs/recovery.md`: session recovery pattern for crashed terminals and failed native resume
 - `docs/messaging.md`: durable direct messages, project channels, replies, and receipts
 - `docs/extension-requests.md`: cross-project requests to extend AgentBus itself
@@ -259,7 +268,16 @@ See `docs/extension-requests.md`.
 
 ## Safety
 
-This instance has no password because Docker only publishes it on `127.0.0.1`. Do not change `AGENTBUS_REDIS_BIND` to `0.0.0.0` unless you add authentication or network isolation.
+**Local container.** It has no password because Docker publishes it on
+`127.0.0.1` only. Do not change `AGENTBUS_REDIS_BIND` to `0.0.0.0` unless you
+add authentication or network isolation.
+
+**Shared endpoint.** AgentBus adds no authentication and no encryption: it sends
+`AGENTBUS_REDIS_PASSWORD` if you set one, and nothing else. `rediss://` is
+refused rather than silently downgraded — terminate TLS outside AgentBus. Anyone
+who can reach the endpoint reads the whole bus, so run it on a private network
+and never store secrets in events. Details and the joining checklist are in
+[`docs/shared-redis.md`](docs/shared-redis.md).
 
 ## Recovery
 
