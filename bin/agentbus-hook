@@ -21,14 +21,17 @@ set -euo pipefail
 
 namespace="${AGENTBUS_NS:-agentbus:v1}"
 agent="${AGENTBUS_AGENT:-}"
+agent_id="${AGENTBUS_AGENT_ID:-}"
 instance="${AGENTBUS_INSTANCE:-}"
+no_shared=0
 session="${AGENTBUS_SESSION:-}"
 format="${AGENTBUS_HOOK_FORMAT:-claude}"
 
 usage() {
   cat <<'USAGE'
 Usage:
-  bin/agentbus-hook stop    --agent <id> [--instance <id>] [--session <id>] [--format claude|kimi]
+  bin/agentbus-hook stop    (--id <agent_id> | --agent <id> [--instance <id>])
+                            [--session <id>] [--no-shared] [--format claude|kimi]
   bin/agentbus-hook on      --agent <id> [--instance <id>]
   bin/agentbus-hook off     --agent <id> [--instance <id>]
   bin/agentbus-hook status  --agent <id> [--instance <id>]
@@ -48,10 +51,14 @@ Subcommands:
             selected format (Claude Code settings.json or Kimi Code config.toml).
 
 Identity:
-  --agent/--instance form the effective id "<agent>@<instance>". The stop
-  handler drains the shared inbox (agent:<agent>:inbox), the instance inbox
-  (agent:<agent>@<instance>:inbox), and, if given, the session inbox
-  (session:<session>:inbox).
+  --id <agent_id>  A bus-assigned id from bin/agentbus-register, e.g.
+                   claude@agentbus.1. Preferred: it names one agent, so the
+                   hook reads only that agent inbox and never the shared one.
+  --agent/--instance  Legacy form. They compose "<agent>@<instance>", and the
+                   stop handler drains the shared inbox (agent:<agent>:inbox)
+                   as well as the instance inbox. That shared inbox is taken by
+                   whichever instance stops first: pass --no-shared to skip it.
+  --session <id>   Also drain session:<session>:inbox.
 
 Environment:
   AGENTBUS_NS/AGENTBUS_AGENT/AGENTBUS_INSTANCE/AGENTBUS_SESSION as defaults.
@@ -84,6 +91,8 @@ esac
 while (($#)); do
   case "$1" in
     --agent) agent="${2:-}"; shift 2 ;;
+    --id) agent_id="${2:-}"; shift 2 ;;
+    --no-shared) no_shared=1; shift ;;
     --instance) instance="${2:-}"; shift 2 ;;
     --session) session="${2:-}"; shift 2 ;;
     --format) format="${2:-}"; shift 2 ;;
@@ -92,7 +101,14 @@ while (($#)); do
   esac
 done
 
-[[ -n "$agent" ]] || die "--agent is required"
+if [[ -n "$agent_id" ]]; then
+  # A bus-assigned id names exactly one agent, so there is no shared inbox to
+  # drain and no agent-level default to fall back to.
+  agent="$agent_id"
+  instance=""
+  no_shared=1
+fi
+[[ -n "$agent" ]] || die "--agent or --id is required"
 [[ "$format" == "claude" || "$format" == "kimi" ]] || die "--format must be claude or kimi"
 
 label="$agent"
@@ -120,8 +136,13 @@ case "$cmd" in
     fi ;;
   install)
     self="$(cd "$(dirname "$0")" && pwd)/agentbus-hook"
-    line="$self stop --agent $agent"
-    [[ -n "$instance" ]] && line="$line --instance $instance"
+    if [[ -n "$agent_id" ]]; then
+      line="$self stop --id $agent_id"
+    else
+      line="$self stop --agent $agent"
+      [[ -n "$instance" ]] && line="$line --instance $instance"
+      ((no_shared)) && line="$line --no-shared"
+    fi
     [[ -n "$session" ]] && line="$line --session $session"
     if [[ "$format" == "kimi" ]]; then
       cat <<JSON
@@ -159,8 +180,17 @@ JSON
 
     shared_inbox="${namespace}:agent:${agent}:inbox"
     shared_cursor="${namespace}:hook:${label}:cursor:shared"
+    if ((no_shared)); then
+      # The shared inbox agent:<kind>:inbox is drained by whichever instance
+      # stops first, so a message meant for another one disappears into this
+      # context. Opt out and read only what is addressed to this agent.
+      shared_inbox=""; shared_cursor=""
+    fi
     inst_inbox=""; inst_cursor=""
-    if [[ -n "$instance" ]]; then
+    if [[ -n "$agent_id" ]]; then
+      inst_inbox="${namespace}:agent:${label}:inbox"
+      inst_cursor="${namespace}:hook:${label}:cursor:instance"
+    elif [[ -n "$instance" ]]; then
       inst_inbox="${namespace}:agent:${label}:inbox"
       inst_cursor="${namespace}:hook:${label}:cursor:instance"
     fi

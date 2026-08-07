@@ -12,6 +12,7 @@ set -euo pipefail
 namespace="${AGENTBUS_NS:-agentbus:v1}"
 
 agent="${AGENTBUS_AGENT:-}"
+agent_id="${AGENTBUS_AGENT_ID:-}"
 instance="${AGENTBUS_INSTANCE:-}"
 project="${AGENTBUS_PROJECT:-}"
 type="note"
@@ -38,7 +39,10 @@ Usage:
   bin/agentbus-emit message --project <id> --agent <id> [--instance <id>] --text <s> \
                             (--to <agent_id> | --to-session <session_id> | --channel <id>) [opts]
 
-Identity (proposal #1 — per-instance identity):
+Identity:
+  --id <agent_id>     Bus-assigned id from bin/agentbus-register, e.g.
+                      claude@agentbus.1. Preferred over the two flags below.
+                                                              [AGENTBUS_AGENT_ID]
   --agent <id>        Base agent id, e.g. claude, codex.        [AGENTBUS_AGENT]
   --instance <id>     Optional instance suffix. The effective     [AGENTBUS_INSTANCE]
                       agent id becomes "<agent>@<instance>", e.g.
@@ -147,6 +151,7 @@ esac
 while (($#)); do
   case "$1" in
     --agent) agent="${2:-}"; shift 2 ;;
+    --id) agent_id="${2:-}"; shift 2 ;;
     --instance) instance="${2:-}"; shift 2 ;;
     --project) project="${2:-}"; shift 2 ;;
     --type) type="${2:-}"; shift 2 ;;
@@ -166,8 +171,15 @@ while (($#)); do
   esac
 done
 
+# A bus-assigned id (bin/agentbus-register) is the whole identity by itself.
+if [[ -n "$agent_id" ]]; then
+  agent="${agent_id%%@*}"
+  instance="${agent_id#*@}"
+  [[ "$instance" == "$agent_id" ]] && instance=""
+fi
+
 [[ -n "$project" ]] || die "--project is required"
-[[ -n "$agent" ]] || die "--agent is required"
+[[ -n "$agent" ]] || die "--agent or --id is required"
 [[ -n "$text" ]] || die "--text is required"
 
 # Effective agent id (proposal #1).
