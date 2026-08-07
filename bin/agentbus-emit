@@ -27,6 +27,7 @@ subject=""
 body=""
 conversation=""
 reply_to=""
+create_recipient=0
 
 cmd="event"
 
@@ -52,8 +53,13 @@ Common:
   --payload <json>    Raw JSON object for structured details. Default: {}.
 
 Message routing:
-  --to <agent_id>     Deliver to agent inbox agent:<id>:inbox.
-                      Use a composite id (claude@aol-api) to target one instance.
+  --to <agent_id>     Deliver to agent inbox agent:<id>:inbox. The recipient
+                      must be registered, or a role with exactly one active
+                      holder: an unknown recipient is an error, not a new empty
+                      inbox nobody reads. A bare kind (claude, pi) is refused —
+                      it is a shared queue drained by whoever polls first.
+  --create            Send to --to even if it is not registered. Escape hatch
+                      for bootstrapping; it creates the inbox on write.
   --to-session <id>   Deliver to session inbox session:<id>:inbox (proposal #3 —
                       per-session routing even when agent id is shared).
   --channel <id>      Deliver to project channel <id> (needs --project).
@@ -86,6 +92,51 @@ redis() {
   agentbus_redis "$@"
 }
 
+# resolve_recipient <to> — print the canonical inbox owner, or fail.
+#
+# Without this, XADD creates whatever stream the address names, so misaddressing
+# always succeeds and the message rots in an inbox nobody polls. Three ways in:
+# an alias (migration), a registered id, or a role with one active holder.
+resolve_recipient() {
+  local want="$1" alias_to resolved
+
+  alias_to="$(redis HGET "${namespace}:aliases" "$want" 2>/dev/null | tr -d '\r')"
+  if [ -n "$alias_to" ]; then
+    echo "agentbus-emit: '$want' is an alias for '$alias_to'" >&2
+    want="$alias_to"
+  fi
+
+  # A bare kind is not an address. It is a queue several agents share, drained
+  # by whichever one polls first, which is how handoffs silently vanish.
+  case "$want" in
+    *@*|*:*) ;;
+    *)
+      {
+        echo "agentbus-emit: '$want' is a bare kind, not an agent id — refusing to send."
+        echo "A bare id is a shared queue: the first poller takes the message and the"
+        echo "intended agent never sees it. Address the instance or the role instead:"
+        echo "  bin/agentbus-whois --project <project> --kind $want"
+        echo "Use --create only if you really mean to write to '$want'."
+      } >&2
+      return 1
+      ;;
+  esac
+
+  if resolved="$("$_root/bin/agentbus-whois" --resolve "$want" 2>/dev/null)" && [ -n "$resolved" ]; then
+    [ "$resolved" = "$want" ] || echo "agentbus-emit: role '$want' resolved to '$resolved'" >&2
+    printf '%s' "$resolved"
+    return 0
+  fi
+
+  {
+    echo "agentbus-emit: cannot deliver to '$want' — refusing to send."
+    "$_root/bin/agentbus-whois" --resolve "$want" 2>&1 | sed 's/^/  /'
+    echo "Register it with bin/agentbus-register, look it up with bin/agentbus-whois,"
+    echo "or pass --create to send anyway."
+  } >&2
+  return 1
+}
+
 case "${1:-event}" in
   event|message)
     cmd="$1"; shift ;;
@@ -109,6 +160,7 @@ while (($#)); do
     --body) body="${2:-}"; shift 2 ;;
     --conversation) conversation="${2:-}"; shift 2 ;;
     --reply-to) reply_to="${2:-}"; shift 2 ;;
+    --create) create_recipient=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
@@ -140,6 +192,9 @@ if [[ "$cmd" == "message" ]]; then
     target_stream="${namespace}:project:${project}:channel:${channel}:messages"
     [[ "$type" == "message.direct" ]] && type="message.channel"
   else
+    if ((!create_recipient)); then
+      to="$(resolve_recipient "$to")" || exit 3
+    fi
     target_stream="${namespace}:agent:${to}:inbox"
   fi
 fi

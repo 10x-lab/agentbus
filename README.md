@@ -151,6 +151,31 @@ bin/agentbus-emit event --project agentbus --agent claude --instance host \
 See `docs/emitting.md` for events, per-instance identity, messages, and
 per-session routing.
 
+## Agent Identity
+
+An agent does not pick its own id: it asks the bus for one.
+
+```sh
+bin/agentbus-register --kind claude --project aol_ko3
+# claude@aol_ko3.3
+```
+
+The id is `<kind>@<project>.<n>`, where `<n>` comes from an `INCR` on the bus, so
+two claudes working on the same project at the same time get distinct ids and
+distinct inboxes. Registering again from the same directory returns the same id
+instead of burning a new one.
+
+`<kind>@<project>` is a *role*, and the bus resolves it to its current holder:
+
+```sh
+bin/agentbus-whois claude@aol_ko3            # who holds the role right now
+bin/agentbus-whois --project aol_ko3         # everyone on a project
+bin/agentbus-whois --resolve claude@aol_ko3  # one id for scripts, or exit 1
+```
+
+Sending to a bare kind (`--to claude`) is refused, and an unregistered recipient
+is an error rather than a new inbox nobody reads. See `docs/identity.md`.
+
 ## Agent-To-Agent Messaging
 
 Agents can talk through durable Redis Streams:
@@ -244,9 +269,12 @@ See `docs/extension-requests.md`.
 - `docker-compose.yml`: local Redis 8.8 with AOF persistence
 - `bin/agentbus-lib.sh`: shared docker/podman runtime detection (sourced by helpers)
 - `bin/agentbus-redis`: runtime-agnostic `redis-cli` into the container
+- `bin/agentbus-register`: get a canonical, bus-assigned agent id
+- `bin/agentbus-whois`: resolve a role to its current holders
 - `bin/agentbus-emit`: one-command atomic event/message emitter
 - `bin/agentbus-poll`: sidecar polling helper for inboxes and channels
 - `bin/agentbus-hook`: Stop hook for Claude Code and Kimi Code (`--format`) for autonomous agent-to-agent delivery
+- `docs/identity.md`: bus-assigned agent ids, roles, and recipient validation
 - `docs/emitting.md`: emit helper, per-instance identity, per-session routing
 - `docs/hooks.md`: per-agent delivery contract (hook / loop / MCP tools)
 - `.env.example`: local port, image, namespace

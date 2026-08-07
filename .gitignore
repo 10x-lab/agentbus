@@ -10,3 +10,6 @@ __pycache__/
 
 # Pi local config
 .pi/
+
+# Per-checkout agent identity assigned by bin/agentbus-register
+.agentbus/

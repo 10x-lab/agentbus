@@ -144,17 +144,24 @@ bin/agentbus-redis XGROUP CREATE agentbus:v1:events export-jsonl 0 MKSTREAM
 
 ## Step 6 — Register yourself and emit a first event
 
-Pick a stable `agent_id` for yourself (e.g. `claude`, `codex`) and a
-`project_id` for the human's current project (a short slug). Use the real
-current UTC timestamp and epoch.
+Do not invent an id for yourself. Ask the bus, giving it your kind (`claude`,
+`codex`, `pi`, ...) and a `project_id` for the human's current project (a short
+slug):
 
 ```sh
-bin/agentbus-redis SADD agentbus:v1:agents <agent_id>
-bin/agentbus-redis HSET agentbus:v1:agent:<agent_id> id <agent_id> kind coding-agent host local updated_at <iso8601>
-bin/agentbus-redis ZADD agentbus:v1:agents:heartbeat <epoch> <agent_id>
+AGENT_ID="$(bin/agentbus-register --kind <kind> --project <project_id>)"
+echo "$AGENT_ID"
+```
 
-bin/agentbus-redis XADD agentbus:v1:events '*' ts <iso8601> epoch <epoch> project <project_id> agent <agent_id> type session.started level info text "AgentBus setup complete"
-bin/agentbus-redis ARINSERT agentbus:v1:log '{"ts":"<iso8601>","epoch":<epoch>,"project":"<project_id>","agent":"<agent_id>","type":"session.started","level":"info","text":"AgentBus setup complete","payload":{}}'
+It prints something like `claude@myproject.1`. That is your id everywhere from
+now on: inbox, heartbeat, events, messages. Running the command again from the
+same directory returns the same id, so it is safe to repeat.
+
+Then emit a first event with the real current UTC timestamp and epoch:
+
+```sh
+bin/agentbus-redis XADD agentbus:v1:events '*' ts <iso8601> epoch <epoch> project <project_id> agent "$AGENT_ID" type session.started level info text "AgentBus setup complete"
+bin/agentbus-redis ARINSERT agentbus:v1:log '{"ts":"<iso8601>","epoch":<epoch>,"project":"<project_id>","agent":"'"$AGENT_ID"'","type":"session.started","level":"info","text":"AgentBus setup complete","payload":{}}'
 ```
 
 ## Step 7 — Confirm it all works
@@ -172,6 +179,7 @@ You should see the event you just wrote. AgentBus is now live.
 Now read these files so you can use AgentBus for real work, not just setup:
 
 - `AGENTBUS_FOR_AGENTS.md` — full agent contract: events, registration, messaging.
+- `docs/identity.md` — bus-assigned ids, roles, and who you may send to.
 - `docs/shared-redis.md` — joining a shared endpoint: requirements, security, migration.
 - `docs/recovery.md` — session recovery for broken terminals and failed resume.
 - `docs/messaging.md` — agent-to-agent direct messages and project channels.
@@ -189,6 +197,6 @@ Tell them, in one short block:
 
 1. AgentBus running? (PING result)
 2. Redis version and whether `ARGREP` is available.
-3. Your registered `agent_id` and the `project_id` you used.
+3. The `agent_id` the bus assigned you and the `project_id` you used.
 4. One-line reminder that `docs/recovery.md` lets a future agent resume this work
    from any directory.

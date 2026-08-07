@@ -9,6 +9,9 @@ AgentBus is a Redis coordination bus, either shared or machine-local.
 - Requires Redis >= 8.8 (Array type: `ARINSERT`, `ARGREP`, `ARLASTITEMS`).
 - Password: none by default; `AGENTBUS_REDIS_PASSWORD` if the remote needs one.
 - Namespace: `agentbus:v1`
+- Agent ids are assigned by the bus: `bin/agentbus-register --kind <k> --project
+  <p>` returns `<kind>@<project>.<n>`. Address others by their id or role, never
+  by a bare kind. See `docs/identity.md`.
 - Durable live event bus: `agentbus:v1:events` as a Redis Stream
 - Searchable text log: `agentbus:v1:log` as a Redis Array
 - Project searchable log: `agentbus:v1:project:{project_id}:log` as a Redis Array

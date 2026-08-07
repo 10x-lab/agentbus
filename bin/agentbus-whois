@@ -1,0 +1,216 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# agentbus-whois: ask the bus who is behind a role or an id.
+#
+# A role (claude@aol_ko3) can have several holders at once — that is the whole
+# reason ids carry a bus-assigned instance number. This resolves the role to its
+# current holders and shows enough (cwd, host, last seen) to pick the right one.
+#
+#   bin/agentbus-whois claude@aol_ko3          list the holders of a role
+#   bin/agentbus-whois claude@aol_ko3.3        describe one agent
+#   bin/agentbus-whois --project aol_ko3       every agent on a project
+#   bin/agentbus-whois --resolve claude@aol_ko3  print one id, or fail loudly
+
+namespace="${AGENTBUS_NS:-agentbus:v1}"
+
+query=""
+kind=""
+project=""
+stale="${AGENTBUS_STALE_AFTER:-900}"
+show_all=0
+resolve=0
+
+usage() {
+  cat <<'USAGE'
+Usage:
+  bin/agentbus-whois <role|agent_id>
+  bin/agentbus-whois --project <id> [--kind <kind>]
+  bin/agentbus-whois --resolve <role>
+
+Options:
+  --project <id>   Restrict to / query a project.
+  --kind <kind>    Restrict to one kind (claude, codex, pi, ...).
+  --stale <sec>    Seconds without a heartbeat before an agent counts as
+                   stale. Default: 900.        [AGENTBUS_STALE_AFTER]
+  --all            Include stale agents in the listing.
+  --resolve        Print exactly one agent id on stdout and nothing else.
+                   Exits 1 with an explanation if the role has no active
+                   holder, or more than one. Meant for scripts.
+
+Exit codes:
+  0  resolved / found
+  1  no holder, or ambiguous under --resolve
+  2  usage error
+USAGE
+}
+
+die() {
+  echo "agentbus-whois: $*" >&2
+  exit 2
+}
+
+_root="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+while [ "$_root" != "/" ] && [ ! -f "$_root/bin/agentbus-lib.sh" ]; do _root="$(dirname "$_root")"; done
+[ -f "$_root/bin/agentbus-lib.sh" ] && . "$_root/bin/agentbus-lib.sh"
+
+redis() {
+  command -v agentbus_redis >/dev/null 2>&1 || die "agentbus-lib.sh not found; cannot reach AgentBus"
+  agentbus_redis "$@"
+}
+
+while (($#)); do
+  case "$1" in
+    --project) project="${2:-}"; shift 2 ;;
+    --kind) kind="${2:-}"; shift 2 ;;
+    --stale) stale="${2:-}"; shift 2 ;;
+    --all) show_all=1; shift ;;
+    --resolve) resolve=1; shift ;;
+    -h|--help|help) usage; exit 0 ;;
+    -*) die "unknown argument: $1" ;;
+    *) query="$1"; shift ;;
+  esac
+done
+
+now="$(date -u +%s)"
+
+# _seen <id> — epoch of the last heartbeat, or 0.
+_seen() {
+  local s
+  s="$(redis ZSCORE "${namespace}:agents:heartbeat" "$1" 2>/dev/null | tr -d '\r')"
+  printf '%s' "${s%%.*}" | grep -q '^[0-9]\+$' && printf '%s' "${s%%.*}" || printf '0'
+}
+
+# _field <id> <field>
+_field() {
+  redis HGET "${namespace}:agent:$1" "$2" 2>/dev/null | tr -d '\r'
+}
+
+# _holders <role> — ids in the role set, or (for legacy agents registered before
+# roles existed) the role itself when it is a plain member of the agents set.
+_holders() {
+  local role="$1" ids
+  ids="$(redis SMEMBERS "${namespace}:role:${role}" 2>/dev/null | tr -d '\r' | sed '/^$/d')"
+  if [ -z "$ids" ] && [ "$(redis SISMEMBER "${namespace}:agents" "$role" 2>/dev/null | tr -d '\r')" = "1" ]; then
+    ids="$role"
+  fi
+  printf '%s\n' "$ids" | sed '/^$/d' | sort
+}
+
+_describe() {
+  local id="$1" seen age mark
+  seen="$(_seen "$id")"
+  if [ "$seen" -gt 0 ]; then
+    age=$((now - seen))
+  else
+    age=-1
+  fi
+  if [ "$age" -ge 0 ] && [ "$age" -le "$stale" ]; then mark="active"; else mark="stale"; fi
+  printf '%s\t%s\t%s\t%s\t%s\n' \
+    "$id" "$mark" "$( [ "$age" -ge 0 ] && echo "${age}s ago" || echo "never" )" \
+    "$(_field "$id" host)" "$(_field "$id" cwd)"
+}
+
+_is_active() {
+  local seen age
+  seen="$(_seen "$1")"
+  [ "$seen" -gt 0 ] || return 1
+  age=$((now - seen))
+  [ "$age" -le "$stale" ]
+}
+
+# ---------------------------------------------------------------------------
+# --resolve: one id on stdout, or a loud failure.
+# ---------------------------------------------------------------------------
+if ((resolve)); then
+  [ -n "$query" ] || { [ -n "$kind" ] && [ -n "$project" ] && query="${kind}@${project}"; }
+  [ -n "$query" ] || die "--resolve needs a role, or --kind with --project"
+
+  # Already a concrete id: accept it if it is registered.
+  if [ "$(redis SISMEMBER "${namespace}:agents" "$query" 2>/dev/null | tr -d '\r')" = "1" ] &&
+     [ -z "$(redis SMEMBERS "${namespace}:role:${query}" 2>/dev/null | tr -d '\r' | sed '/^$/d')" ]; then
+    echo "$query"
+    exit 0
+  fi
+
+  all=()
+  while IFS= read -r _l; do [ -n "$_l" ] && all+=("$_l"); done < <(_holders "$query")
+  if [ "${#all[@]}" -eq 0 ]; then
+    echo "agentbus-whois: no agent holds the role '$query'" >&2
+    exit 1
+  fi
+
+  active=()
+  for id in "${all[@]}"; do _is_active "$id" && active+=("$id"); done
+
+  if [ "${#active[@]}" -eq 1 ]; then
+    echo "${active[0]}"
+    exit 0
+  fi
+  if [ "${#active[@]}" -eq 0 ]; then
+    {
+      echo "agentbus-whois: role '$query' has no holder seen in the last ${stale}s."
+      echo "Last known holders:"
+      for id in "${all[@]}"; do _describe "$id"; done
+    } >&2
+    exit 1
+  fi
+  {
+    echo "agentbus-whois: role '$query' has ${#active[@]} active holders; pick one explicitly."
+    for id in "${active[@]}"; do _describe "$id"; done
+  } >&2
+  exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# Listing / description.
+# ---------------------------------------------------------------------------
+header() { printf '%s\t%s\t%s\t%s\t%s\n' "ID" "STATUS" "LAST SEEN" "HOST" "CWD"; }
+
+if [ -n "$query" ]; then
+  # A concrete id, if the bus knows it and it is not itself a role.
+  role_members="$(redis SMEMBERS "${namespace}:role:${query}" 2>/dev/null | tr -d '\r' | sed '/^$/d')"
+  if [ -z "$role_members" ] &&
+     [ "$(redis SISMEMBER "${namespace}:agents" "$query" 2>/dev/null | tr -d '\r')" = "1" ]; then
+    redis HGETALL "${namespace}:agent:${query}"
+    echo
+    header
+    _describe "$query"
+    exit 0
+  fi
+
+  all=()
+  while IFS= read -r _l; do [ -n "$_l" ] && all+=("$_l"); done < <(_holders "$query")
+  if [ "${#all[@]}" -eq 0 ]; then
+    echo "agentbus-whois: nothing registered under '$query'" >&2
+    near="$(redis SMEMBERS "${namespace}:agents" 2>/dev/null | tr -d '\r' | grep -F "${query%%[@.]*}" || true)"
+    if [ -n "$near" ]; then
+      echo "Near matches:" >&2
+      printf '%s\n' "$near" | sed 's/^/  /' >&2
+    fi
+    exit 1
+  fi
+  header
+  for id in "${all[@]}"; do
+    ((show_all)) || _is_active "$id" || continue
+    _describe "$id"
+  done
+  exit 0
+fi
+
+[ -n "$project" ] || die "give a role, an agent id, or --project"
+
+members=()
+while IFS= read -r _l; do [ -n "$_l" ] && members+=("$_l"); done < <(redis SMEMBERS "${namespace}:agents" 2>/dev/null | tr -d '\r' | sed '/^$/d' | sort)
+header
+for id in "${members[@]}"; do
+  p="$(_field "$id" project)"
+  k="$(_field "$id" kind)"
+  # Fall back to parsing the id for agents registered before the role fields.
+  [ -n "$p" ] || { p="${id#*@}"; p="${p%%.*}"; }
+  [ -n "$k" ] || k="${id%%@*}"
+  [ "$p" = "$project" ] || continue
+  [ -z "$kind" ] || [ "$k" = "$kind" ] || continue
+  ((show_all)) || _is_active "$id" || continue
+  _describe "$id"
+done

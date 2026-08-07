@@ -1,0 +1,201 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# agentbus-register: get a canonical agent id from the bus.
+#
+# The id is <kind>@<project>.<n>, and the bus mints it — the agent does not
+# choose it. <n> comes from INCR on a per-role counter, so two agents of the
+# same kind working on the same project at the same time get distinct ids
+# (claude@aol_ko3.3 and claude@aol_ko3.4) and therefore distinct inboxes.
+#
+# Re-registering from the same place returns the SAME id instead of burning a
+# new one. "The same place" is a fingerprint over kind, project, host, cwd and
+# (when available) the agent's native session id, stored in a claims hash. A
+# terminal that restarts resumes its id; a genuinely new terminal gets the next
+# one. Idempotency lives on the bus, not in the agent's memory.
+#
+# The id is also written to .agentbus/identity in the working directory so the
+# next invocation, hook, or script can read it back without asking the bus.
+
+namespace="${AGENTBUS_NS:-agentbus:v1}"
+
+kind=""
+project=""
+cwd=""
+host=""
+session=""
+status="active"
+goal=""
+force_new=0
+write_identity=1
+quiet=0
+
+usage() {
+  cat <<'USAGE'
+Usage:
+  bin/agentbus-register --kind <kind> --project <id> [opts]
+
+Mints (or recovers) the canonical agent id and prints it on stdout.
+
+Required:
+  --kind <kind>       Agent kind: claude, codex, pi, droid, ...  [AGENTBUS_KIND]
+  --project <id>      Project id (slug).                         [AGENTBUS_PROJECT]
+
+Optional:
+  --cwd <path>        Working directory. Default: current directory.
+  --host <name>       Host name. Default: hostname -s.
+  --session <id>      Native session id, if the agent has one. Part of the
+                      fingerprint: two sessions in the same directory then get
+                      two ids instead of sharing one inbox.
+  --status <s>        active|paused|blocked|done|abandoned. Default: active.
+  --goal <s>          Short goal, stored on the agent hash.
+  --force-new         Mint a new id even if this fingerprint already claimed
+                      one, and rebind the fingerprint to it.
+  --no-identity-file  Do not write .agentbus/identity.
+  --quiet             Print the id only, no explanatory line on stderr.
+
+Keys written:
+  <ns>:agents                      SET of canonical ids
+  <ns>:agent:<id>                  HASH id kind project role cwd host status ...
+  <ns>:agents:heartbeat            ZSET id -> epoch
+  <ns>:role:<kind>@<project>       SET of ids currently holding that role
+  <ns>:claims                      HASH fingerprint -> id
+  <ns>:seq:agent:<kind>@<project>  counter behind <n>
+
+Resolve a role to its current holder with bin/agentbus-whois.
+USAGE
+}
+
+die() {
+  echo "agentbus-register: $*" >&2
+  exit 2
+}
+
+_root="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+while [ "$_root" != "/" ] && [ ! -f "$_root/bin/agentbus-lib.sh" ]; do _root="$(dirname "$_root")"; done
+[ -f "$_root/bin/agentbus-lib.sh" ] && . "$_root/bin/agentbus-lib.sh"
+
+redis() {
+  command -v agentbus_redis >/dev/null 2>&1 || die "agentbus-lib.sh not found; cannot reach AgentBus"
+  agentbus_redis "$@"
+}
+
+while (($#)); do
+  case "$1" in
+    --kind) kind="${2:-}"; shift 2 ;;
+    --project) project="${2:-}"; shift 2 ;;
+    --cwd) cwd="${2:-}"; shift 2 ;;
+    --host) host="${2:-}"; shift 2 ;;
+    --session) session="${2:-}"; shift 2 ;;
+    --status) status="${2:-}"; shift 2 ;;
+    --goal) goal="${2:-}"; shift 2 ;;
+    --force-new) force_new=1; shift ;;
+    --no-identity-file) write_identity=0; shift ;;
+    --quiet) quiet=1; shift ;;
+    -h|--help|help) usage; exit 0 ;;
+    *) die "unknown argument: $1" ;;
+  esac
+done
+
+kind="${kind:-${AGENTBUS_KIND:-}}"
+project="${project:-${AGENTBUS_PROJECT:-}}"
+
+[[ -n "$kind" ]] || die "--kind is required"
+[[ -n "$project" ]] || die "--project is required"
+
+# The kind is the base name only. A kind containing @ or . would produce an id
+# that cannot be parsed back into role and instance number.
+case "$kind" in
+  *@*|*.*|*" "*) die "--kind must not contain '@', '.' or spaces: $kind" ;;
+esac
+case "$project" in
+  *@*|*" "*) die "--project must not contain '@' or spaces: $project" ;;
+esac
+
+cwd="${cwd:-$PWD}"
+host="${host:-$(hostname -s 2>/dev/null || echo local)}"
+
+role="${kind}@${project}"
+ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+epoch="$(date -u +%s)"
+
+# Fingerprint: same kind + project + host + cwd + native session == same agent.
+_hash() {
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | cut -c1-16
+  else
+    cksum | tr -d ' \n' | cut -c1-16
+  fi
+}
+fingerprint="$(printf '%s\n%s\n%s\n%s\n%s' "$kind" "$project" "$host" "$cwd" "$session" | _hash)"
+
+# KEYS: 1 claims 2 seq 3 agents 4 heartbeat 5 roleset
+# ARGV: 1 fingerprint 2 role 3 kind 4 project 5 cwd 6 host 7 ts 8 epoch
+#       9 namespace 10 force_new 11 status 12 goal 13 session
+lua='
+local id = false
+if ARGV[10] ~= "1" then
+  id = redis.call("HGET", KEYS[1], ARGV[1])
+end
+local minted = "0"
+if not id then
+  local n = redis.call("INCR", KEYS[2])
+  id = ARGV[2] .. "." .. n
+  minted = "1"
+end
+redis.call("HSET", KEYS[1], ARGV[1], id)
+redis.call("SADD", KEYS[3], id)
+redis.call("SADD", KEYS[5], id)
+redis.call("ZADD", KEYS[4], ARGV[8], id)
+
+local h = ARGV[9] .. ":agent:" .. id
+redis.call("HSET", h,
+  "id", id, "kind", ARGV[3], "project", ARGV[4], "role", ARGV[2],
+  "cwd", ARGV[5], "host", ARGV[6], "status", ARGV[11],
+  "fingerprint", ARGV[1], "session", ARGV[13],
+  "inbox", ARGV[9] .. ":agent:" .. id .. ":inbox",
+  "updated_at", ARGV[7])
+if minted == "1" then
+  redis.call("HSET", h, "started_at", ARGV[7])
+end
+if ARGV[12] ~= "" then
+  redis.call("HSET", h, "goal", ARGV[12])
+end
+return {id, minted}
+'
+
+out="$(redis EVAL "$lua" 5 \
+  "${namespace}:claims" "${namespace}:seq:agent:${role}" "${namespace}:agents" \
+  "${namespace}:agents:heartbeat" "${namespace}:role:${role}" \
+  "$fingerprint" "$role" "$kind" "$project" "$cwd" "$host" "$ts" "$epoch" \
+  "$namespace" "$force_new" "$status" "$goal" "$session")"
+
+agent_id="$(printf '%s\n' "$out" | sed -n '1p')"
+minted="$(printf '%s\n' "$out" | sed -n '2p')"
+
+[[ -n "$agent_id" ]] || die "the bus did not return an id"
+
+# Create the inbox consumer group so messages sent before the first poll are
+# not lost: without a group, XREADGROUP from > only sees what arrives later.
+redis XGROUP CREATE "${namespace}:agent:${agent_id}:inbox" "agentbus-poll:${agent_id}" 0 MKSTREAM >/dev/null 2>&1 || true
+
+if ((write_identity)); then
+  if mkdir -p "$cwd/.agentbus" 2>/dev/null; then
+    {
+      echo "# Written by bin/agentbus-register. The id is assigned by the bus."
+      echo "AGENTBUS_AGENT_ID=$agent_id"
+      echo "AGENTBUS_ROLE=$role"
+      echo "AGENTBUS_KIND=$kind"
+      echo "AGENTBUS_PROJECT=$project"
+    } > "$cwd/.agentbus/identity" 2>/dev/null || true
+  fi
+fi
+
+echo "$agent_id"
+if ((!quiet)); then
+  if [[ "$minted" == "1" ]]; then
+    echo "agentbus-register: minted $agent_id (role $role, new instance)" >&2
+  else
+    echo "agentbus-register: recovered $agent_id (role $role, same fingerprint)" >&2
+  fi
+fi
