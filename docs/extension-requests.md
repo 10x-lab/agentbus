@@ -173,17 +173,17 @@ blocked
 Find open AgentBus extension requests:
 
 ```sh
-docker exec agentbus-redis redis-cli ARGREP agentbus:v1:project:agentbus:log + - MATCH "\"type\":\"agentbus.extension.request\"" WITHVALUES LIMIT 20
+bin/agentbus-redis ARGREP agentbus:v1:project:agentbus:log + - MATCH "\"type\":\"agentbus.extension.request\"" WITHVALUES LIMIT 20
 ```
 
 Find requests from one source project:
 
 ```sh
-docker exec agentbus-redis redis-cli ARGREP agentbus:v1:project:aol-ko3:log + - MATCH "\"target_project\":\"agentbus\"" WITHVALUES LIMIT 20
+bin/agentbus-redis ARGREP agentbus:v1:project:aol-ko3:log + - MATCH "\"target_project\":\"agentbus\"" WITHVALUES LIMIT 20
 ```
 
 Read the maintainer inbox:
 
 ```sh
-docker exec agentbus-redis redis-cli XREVRANGE agentbus:v1:agent:agentbus:maintainer:inbox + - COUNT 10
+bin/agentbus-redis XREVRANGE agentbus:v1:agent:agentbus:maintainer:inbox + - COUNT 10
 ```

@@ -44,8 +44,9 @@ Options:
 Environment:
   AGENTBUS_NS         Redis key namespace. Default: agentbus:v1.
 
-Container runtime is auto-detected (docker or podman) via bin/agentbus-lib.sh.
-Override with AGENTBUS_CONTAINER_RUNTIME=docker|podman.
+Endpoint resolution goes through bin/agentbus-lib.sh: the declared remote Redis
+(AGENTBUS_REDIS_URL) when configured, the local docker/podman container
+otherwise. Run `bin/agentbus-redis --endpoint` to see which is active.
 USAGE
 }
 

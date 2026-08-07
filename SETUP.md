@@ -12,9 +12,18 @@ whether the native Array commands (`ARGREP`) are available.
 
 ## What AgentBus is
 
-A local Redis coordination and continuity bus for coding agents on one machine.
-It runs Redis in Docker on `127.0.0.1:6389` and gives agents durable events,
+A Redis coordination and continuity bus for coding agents: durable events,
 searchable logs, session recovery, and agent-to-agent messaging.
+
+Two deployments, and you pick one deliberately:
+
+- **Shared Redis**, declared with `AGENTBUS_REDIS_URL` in `.env`. Use it when
+  several machines or agents must see the same bus. Skip Steps 0 and 3 below
+  and jump to *Step 2 — Configure the environment*.
+- **Local Redis in Docker** on `127.0.0.1:6389`, the default when nothing is
+  declared. This runbook covers it end to end.
+
+`bin/agentbus-redis --endpoint` always tells you which one is active.
 
 It requires **Redis >= 8.8**, because it uses the native Array data type and the
 `ARGREP` search command introduced in that release. The pinned image
@@ -53,9 +62,16 @@ If the directory already exists, `cd` into it and `git pull` instead.
 [ -f .env ] || cp .env.example .env
 ```
 
-Defaults are fine (localhost port `6389`, namespace `agentbus:v1`). Do not change
-`AGENTBUS_REDIS_BIND` from `127.0.0.1` — binding to `0.0.0.0` exposes an
-unauthenticated Redis to the network.
+For a **shared Redis**, declare the endpoint and stop here for this step:
+
+```sh
+echo 'AGENTBUS_REDIS_URL=redis://<host>:6379/0' >> .env
+bin/agentbus-redis --endpoint
+```
+
+For a **local Redis**, the defaults are fine (localhost port `6389`, namespace
+`agentbus:v1`). Do not change `AGENTBUS_REDIS_BIND` from `127.0.0.1` — binding to
+`0.0.0.0` exposes an unauthenticated Redis to the network.
 
 ## Step 3 — Start Redis
 
@@ -66,7 +82,7 @@ docker compose up -d
 Wait for it to become healthy, then confirm:
 
 ```sh
-docker exec agentbus-redis redis-cli PING
+bin/agentbus-redis PING
 ```
 
 Expected: `PONG`. If the container was already running, this still returns
@@ -75,8 +91,8 @@ Expected: `PONG`. If the container was already running, this still returns
 ## Step 4 — Verify the Redis 8.8 requirement
 
 ```sh
-docker exec agentbus-redis redis-cli INFO server | grep redis_version
-docker exec agentbus-redis redis-cli COMMAND INFO ARGREP
+bin/agentbus-redis INFO server | grep redis_version
+bin/agentbus-redis COMMAND INFO ARGREP
 ```
 
 `redis_version` must be `8.8.0` or higher, and `COMMAND INFO ARGREP` must return
@@ -94,8 +110,8 @@ make init
 If `make` is unavailable, run the two commands it wraps:
 
 ```sh
-docker exec agentbus-redis redis-cli HSET agentbus:v1:meta version 1 redis_image redis:8.8.0-alpine
-docker exec agentbus-redis redis-cli XGROUP CREATE agentbus:v1:events export-jsonl 0 MKSTREAM
+bin/agentbus-redis HSET agentbus:v1:meta version 1 redis_image redis:8.8.0-alpine
+bin/agentbus-redis XGROUP CREATE agentbus:v1:events export-jsonl 0 MKSTREAM
 ```
 
 `BUSYGROUP` from the second command means the group already exists — that is fine.
@@ -107,18 +123,18 @@ Pick a stable `agent_id` for yourself (e.g. `claude`, `codex`) and a
 current UTC timestamp and epoch.
 
 ```sh
-docker exec agentbus-redis redis-cli SADD agentbus:v1:agents <agent_id>
-docker exec agentbus-redis redis-cli HSET agentbus:v1:agent:<agent_id> id <agent_id> kind coding-agent host local updated_at <iso8601>
-docker exec agentbus-redis redis-cli ZADD agentbus:v1:agents:heartbeat <epoch> <agent_id>
+bin/agentbus-redis SADD agentbus:v1:agents <agent_id>
+bin/agentbus-redis HSET agentbus:v1:agent:<agent_id> id <agent_id> kind coding-agent host local updated_at <iso8601>
+bin/agentbus-redis ZADD agentbus:v1:agents:heartbeat <epoch> <agent_id>
 
-docker exec agentbus-redis redis-cli XADD agentbus:v1:events '*' ts <iso8601> epoch <epoch> project <project_id> agent <agent_id> type session.started level info text "AgentBus setup complete"
-docker exec agentbus-redis redis-cli ARINSERT agentbus:v1:log '{"ts":"<iso8601>","epoch":<epoch>,"project":"<project_id>","agent":"<agent_id>","type":"session.started","level":"info","text":"AgentBus setup complete","payload":{}}'
+bin/agentbus-redis XADD agentbus:v1:events '*' ts <iso8601> epoch <epoch> project <project_id> agent <agent_id> type session.started level info text "AgentBus setup complete"
+bin/agentbus-redis ARINSERT agentbus:v1:log '{"ts":"<iso8601>","epoch":<epoch>,"project":"<project_id>","agent":"<agent_id>","type":"session.started","level":"info","text":"AgentBus setup complete","payload":{}}'
 ```
 
 ## Step 7 — Confirm it all works
 
 ```sh
-docker exec agentbus-redis redis-cli ARGREP agentbus:v1:log - + MATCH "setup complete" NOCASE WITHVALUES LIMIT 5
+bin/agentbus-redis ARGREP agentbus:v1:log - + MATCH "setup complete" NOCASE WITHVALUES LIMIT 5
 ```
 
 You should see the event you just wrote. AgentBus is now live.

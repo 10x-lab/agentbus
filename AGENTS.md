@@ -1,9 +1,12 @@
-# AgentBus Local Contract
+# AgentBus Contract
 
-AgentBus is a local Redis coordination bus.
+AgentBus is a Redis coordination bus, either shared or machine-local.
 
-- Redis URL: `redis://127.0.0.1:6389/0`
-- Password: none
+- Redis endpoint: run `bin/agentbus-redis --endpoint`. Either a declared remote
+  (`AGENTBUS_REDIS_URL` in the environment or in `.env`) or the local container
+  on `redis://127.0.0.1:6389/0`. Never hardcode one in scripts or docs.
+- Requires Redis >= 8.8 (Array type: `ARINSERT`, `ARGREP`, `ARLASTITEMS`).
+- Password: none by default; `AGENTBUS_REDIS_PASSWORD` if the remote needs one.
 - Namespace: `agentbus:v1`
 - Durable live event bus: `agentbus:v1:events` as a Redis Stream
 - Searchable text log: `agentbus:v1:log` as a Redis Array
@@ -13,25 +16,26 @@ AgentBus is a local Redis coordination bus.
 - Agent inbox: `agentbus:v1:agent:{agent_id}:inbox` as a Redis Stream
 - Project channels: `agentbus:v1:project:{project_id}:channel:{channel_id}:messages` as Redis Streams
 
-For manual Redis CLI access, prefer the runtime-agnostic wrapper. It works with
-docker or podman, auto-detected:
+For manual Redis CLI access, always use the wrapper. It resolves the endpoint
+and the client for you (host `redis-cli` when present, otherwise borrowed from
+the docker/podman container):
 
 ```sh
+bin/agentbus-redis --endpoint
 bin/agentbus-redis PING
 bin/agentbus-redis <COMMAND> <ARGS...>
 ```
 
-The `docker exec agentbus-redis redis-cli ...` form still works when docker is
-the runtime; `bin/agentbus-redis ...` is the portable equivalent. Force a
-runtime with `AGENTBUS_CONTAINER_RUNTIME=docker|podman`.
+Override with `AGENTBUS_REDIS_URL` (declared remote), `AGENTBUS_LOCAL_ONLY=1`
+(force the container), or `AGENTBUS_CONTAINER_RUNTIME=docker|podman`.
 
 When emitting an event, write it to both the Stream and the Array log. The Stream is for coordination, replay, and consumers. The Array is for direct in-Redis search with `ARGREP`.
 
 When doing meaningful work, update session recovery records before risky or long-running operations:
 
 ```sh
-docker exec agentbus-redis redis-cli HGETALL agentbus:v1:project:<project_id>:resume
-docker exec agentbus-redis redis-cli ARLASTITEMS agentbus:v1:session:<session_id>:checkpoints 5 REV
+bin/agentbus-redis HGETALL agentbus:v1:project:<project_id>:resume
+bin/agentbus-redis ARLASTITEMS agentbus:v1:session:<session_id>:checkpoints 5 REV
 ```
 
 If native `--resume` fails or the shell starts in the wrong directory, query AgentBus before asking the user to re-explain the work.

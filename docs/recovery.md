@@ -114,31 +114,31 @@ HSET agentbus:v1:project:<project_id>:resume updated_at <iso8601> next_step <sho
 
 ## Recovery Commands
 
-From any directory, using the Docker Redis CLI:
+From any directory, using the wrapper (it resolves the endpoint itself):
 
 ```sh
-docker exec agentbus-redis redis-cli ZREVRANGE agentbus:v1:projects:active 0 10 WITHSCORES
-docker exec agentbus-redis redis-cli HGETALL agentbus:v1:project:agentbus:resume
-docker exec agentbus-redis redis-cli ZREVRANGE agentbus:v1:project:agentbus:sessions 0 5 WITHSCORES
-docker exec agentbus-redis redis-cli HGETALL agentbus:v1:session:<session_id>
-docker exec agentbus-redis redis-cli ARLASTITEMS agentbus:v1:session:<session_id>:checkpoints 5 REV
+bin/agentbus-redis ZREVRANGE agentbus:v1:projects:active 0 10 WITHSCORES
+bin/agentbus-redis HGETALL agentbus:v1:project:agentbus:resume
+bin/agentbus-redis ZREVRANGE agentbus:v1:project:agentbus:sessions 0 5 WITHSCORES
+bin/agentbus-redis HGETALL agentbus:v1:session:<session_id>
+bin/agentbus-redis ARLASTITEMS agentbus:v1:session:<session_id>:checkpoints 5 REV
 ```
 
 Search recovery breadcrumbs:
 
 ```sh
-docker exec agentbus-redis redis-cli ARGREP agentbus:v1:log + - MATCH "checkpoint" NOCASE WITHVALUES LIMIT 20
-docker exec agentbus-redis redis-cli ARGREP agentbus:v1:log + - MATCH "resume" NOCASE WITHVALUES LIMIT 20
-docker exec agentbus-redis redis-cli ARGREP agentbus:v1:project:agentbus:log + - MATCH "next_step" NOCASE WITHVALUES LIMIT 20
+bin/agentbus-redis ARGREP agentbus:v1:log + - MATCH "checkpoint" NOCASE WITHVALUES LIMIT 20
+bin/agentbus-redis ARGREP agentbus:v1:log + - MATCH "resume" NOCASE WITHVALUES LIMIT 20
+bin/agentbus-redis ARGREP agentbus:v1:project:agentbus:log + - MATCH "next_step" NOCASE WITHVALUES LIMIT 20
 ```
 
 If the previous agent may have handed off work through AgentBus messaging,
 inspect the active agent inbox and project channels:
 
 ```sh
-docker exec agentbus-redis redis-cli XREVRANGE agentbus:v1:agent:<agent_id>:inbox + - COUNT 10
-docker exec agentbus-redis redis-cli SMEMBERS agentbus:v1:project:<project_id>:channels
-docker exec agentbus-redis redis-cli XREVRANGE agentbus:v1:project:<project_id>:channel:general:messages + - COUNT 10
+bin/agentbus-redis XREVRANGE agentbus:v1:agent:<agent_id>:inbox + - COUNT 10
+bin/agentbus-redis SMEMBERS agentbus:v1:project:<project_id>:channels
+bin/agentbus-redis XREVRANGE agentbus:v1:project:<project_id>:channel:general:messages + - COUNT 10
 ```
 
 Or use the portable helper:
@@ -155,11 +155,11 @@ If an agent starts in an unfamiliar directory or `--resume` fails, it should que
 Minimum query:
 
 ```sh
-docker exec agentbus-redis redis-cli ZREVRANGE agentbus:v1:projects:active 0 10 WITHSCORES
+bin/agentbus-redis ZREVRANGE agentbus:v1:projects:active 0 10 WITHSCORES
 ```
 
 Then inspect the relevant project resume hint:
 
 ```sh
-docker exec agentbus-redis redis-cli HGETALL agentbus:v1:project:<project_id>:resume
+bin/agentbus-redis HGETALL agentbus:v1:project:<project_id>:resume
 ```

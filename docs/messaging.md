@@ -188,19 +188,19 @@ unless you also write a `message.read` or `message.ack` event.
 Find recent agent messages:
 
 ```sh
-docker exec agentbus-redis redis-cli ARGREP agentbus:v1:project:agentbus:log + - MATCH "\"type\":\"message." NOCASE WITHVALUES LIMIT 20
+bin/agentbus-redis ARGREP agentbus:v1:project:agentbus:log + - MATCH "\"type\":\"message." NOCASE WITHVALUES LIMIT 20
 ```
 
 Find a conversation:
 
 ```sh
-docker exec agentbus-redis redis-cli ARLASTITEMS agentbus:v1:conversation:conv-agentbus-bootstrap:log 20 REV
+bin/agentbus-redis ARLASTITEMS agentbus:v1:conversation:conv-agentbus-bootstrap:log 20 REV
 ```
 
 Inspect an agent inbox:
 
 ```sh
-docker exec agentbus-redis redis-cli XREVRANGE agentbus:v1:agent:codex:inbox + - COUNT 10
+bin/agentbus-redis XREVRANGE agentbus:v1:agent:codex:inbox + - COUNT 10
 ```
 
 ## Rules

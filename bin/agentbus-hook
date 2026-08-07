@@ -57,8 +57,9 @@ Environment:
   AGENTBUS_NS/AGENTBUS_AGENT/AGENTBUS_INSTANCE/AGENTBUS_SESSION as defaults.
   AGENTBUS_HOOK_FORMAT as default for --format.
 
-Always uses Docker:
-  docker exec agentbus-redis redis-cli
+Endpoint (via bin/agentbus-lib.sh): the declared remote Redis
+(AGENTBUS_REDIS_URL) when configured, the local docker/podman container
+otherwise. Run `bin/agentbus-redis --endpoint` to see which is active.
 USAGE
 }
 

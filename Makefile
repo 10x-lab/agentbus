@@ -17,7 +17,12 @@ RT := $(shell \
   else echo docker; fi)
 COMPOSE := $(shell if [ "$(RT)" = podman ] && command -v podman-compose >/dev/null 2>&1; then echo podman-compose; else echo "$(RT) compose"; fi)
 
-.PHONY: up down restart logs ping cli init smoke info runtime emit poll poll-maintainer poll-pending
+# Bus access always goes through the wrapper, which targets the declared remote
+# endpoint when there is one and the local container otherwise. up/down/logs
+# stay on compose: they manage the local container, not the bus.
+REDIS := bin/agentbus-redis
+
+.PHONY: up down restart logs ping cli endpoint init smoke info runtime emit poll poll-maintainer poll-pending
 
 up:
 	$(COMPOSE) up -d
@@ -32,26 +37,30 @@ logs:
 	$(COMPOSE) logs -f redis
 
 ping:
-	$(RT) exec $(AGENTBUS_CONTAINER) redis-cli PING
+	$(REDIS) PING
 
 cli:
-	$(RT) exec -it $(AGENTBUS_CONTAINER) redis-cli
+	$(REDIS)
+
+endpoint:
+	@$(REDIS) --endpoint
 
 runtime:
 	@echo "runtime=$(RT) compose=$(COMPOSE) container=$(AGENTBUS_CONTAINER)"
+	@$(REDIS) --endpoint
 
 init:
-	$(RT) exec $(AGENTBUS_CONTAINER) redis-cli HSET $(AGENTBUS_NS):meta version 1 redis_image "$(AGENTBUS_REDIS_IMAGE)"
-	$(RT) exec $(AGENTBUS_CONTAINER) redis-cli XGROUP CREATE $(AGENTBUS_NS):events export-jsonl 0 MKSTREAM || true
+	$(REDIS) HSET $(AGENTBUS_NS):meta version 1 redis_image "$(AGENTBUS_REDIS_IMAGE)"
+	$(REDIS) XGROUP CREATE $(AGENTBUS_NS):events export-jsonl 0 MKSTREAM || true
 
 smoke:
-	$(RT) exec $(AGENTBUS_CONTAINER) redis-cli XADD $(AGENTBUS_NS):events '*' ts "$$(date -u +%Y-%m-%dT%H:%M:%SZ)" project agentbus agent make type smoke level info text "hello from stream"
-	$(RT) exec $(AGENTBUS_CONTAINER) redis-cli ARINSERT $(AGENTBUS_NS):log "{\"ts\":\"$$(date -u +%Y-%m-%dT%H:%M:%SZ)\",\"project\":\"agentbus\",\"agent\":\"make\",\"type\":\"smoke\",\"level\":\"info\",\"text\":\"hello from array\"}"
-	$(RT) exec $(AGENTBUS_CONTAINER) redis-cli ARGREP $(AGENTBUS_NS):log - + MATCH "hello" NOCASE WITHVALUES LIMIT 5
+	$(REDIS) XADD $(AGENTBUS_NS):events '*' ts "$$(date -u +%Y-%m-%dT%H:%M:%SZ)" project agentbus agent make type smoke level info text "hello from stream"
+	$(REDIS) ARINSERT $(AGENTBUS_NS):log "{\"ts\":\"$$(date -u +%Y-%m-%dT%H:%M:%SZ)\",\"project\":\"agentbus\",\"agent\":\"make\",\"type\":\"smoke\",\"level\":\"info\",\"text\":\"hello from array\"}"
+	$(REDIS) ARGREP $(AGENTBUS_NS):log - + MATCH "hello" NOCASE WITHVALUES LIMIT 5
 
 info:
-	$(RT) exec $(AGENTBUS_CONTAINER) redis-cli INFO server
-	$(RT) exec $(AGENTBUS_CONTAINER) redis-cli ARINFO $(AGENTBUS_NS):log || true
+	$(REDIS) INFO server
+	$(REDIS) ARINFO $(AGENTBUS_NS):log || true
 
 emit:
 	@test -n "$(AGENT)" -a -n "$(PROJECT)" -a -n "$(TEXT)" || (echo "Usage: make emit PROJECT=<id> AGENT=<id> TEXT=<s> [TYPE=<t> INSTANCE=<id> PAYLOAD=<json>]"; exit 2)

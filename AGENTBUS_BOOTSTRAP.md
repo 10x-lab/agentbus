@@ -9,12 +9,14 @@ Canonical docs:
 - `AGENTBUS_FOR_AGENTS.md`
 - `docs/recovery.md`
 
-Use Redis through Docker:
+Reach Redis through the wrapper. It targets the declared remote endpoint when
+there is one and the local docker/podman container otherwise
+(`bin/agentbus-redis --endpoint` says which):
 
 ```sh
-docker exec agentbus-redis redis-cli PING
-docker exec agentbus-redis redis-cli ZREVRANGE agentbus:v1:projects:active 0 10 WITHSCORES
-docker exec agentbus-redis redis-cli HGETALL agentbus:v1:project:<project_id>:resume
+bin/agentbus-redis PING
+bin/agentbus-redis ZREVRANGE agentbus:v1:projects:active 0 10 WITHSCORES
+bin/agentbus-redis HGETALL agentbus:v1:project:<project_id>:resume
 ```
 
 When doing meaningful work, register or update an AgentBus session and leave checkpoints.

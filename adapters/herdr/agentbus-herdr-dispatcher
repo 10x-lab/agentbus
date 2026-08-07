@@ -117,6 +117,16 @@ die()  { echo "agentbus-herdr-dispatcher: $*" >&2; exit 2; }
 log()  { echo "[$(date -u +%H:%M:%S)] $*" >> "$LOG_FILE"; }
 stats() { echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $*" >> "$STATS_FILE"; }
 
+# Il fallback "sudo docker exec" vale SOLO quando l'endpoint attivo e' il
+# container locale: se il repo dichiara un Redis remoto, leggere dal container
+# significherebbe drenare un bus diverso da quello su cui scrivono gli agenti.
+_endpoint_kind() {
+  local ep
+  ep="$("$AGENTBUS_BIN/agentbus-redis" --endpoint 2>/dev/null </dev/null)" || return 1
+  echo "${ep%% *}"
+}
+_ENDPOINT_KIND="$(_endpoint_kind || echo container)"
+
 redis() {
   # Try agentbus-redis wrapper first, then sudo -n (non-interactive).
   # </dev/null su ogni chiamata: sotto c'e' "docker exec -i", che consuma lo stdin
@@ -125,7 +135,7 @@ redis() {
   # successivi e veniva processato solo il primo agente della lista.
   if "$AGENTBUS_BIN/agentbus-redis" --raw PING >/dev/null 2>&1 </dev/null; then
     "$AGENTBUS_BIN/agentbus-redis" --raw "$@" 2>/dev/null </dev/null
-  elif sudo -n true 2>/dev/null </dev/null; then
+  elif [[ "$_ENDPOINT_KIND" == "container" ]] && sudo -n true 2>/dev/null </dev/null; then
     sudo -n docker exec agentbus-redis redis-cli --raw "$@" 2>/dev/null </dev/null
   else
     return 1
@@ -185,7 +195,7 @@ resolve_inbox_id() {
 redis_json() {
   if "$AGENTBUS_BIN/agentbus-redis" --json PING >/dev/null 2>&1 </dev/null; then
     "$AGENTBUS_BIN/agentbus-redis" --json "$@" 2>/dev/null </dev/null
-  elif sudo -n true 2>/dev/null </dev/null; then
+  elif [[ "$_ENDPOINT_KIND" == "container" ]] && sudo -n true 2>/dev/null </dev/null; then
     sudo -n docker exec agentbus-redis redis-cli --json "$@" 2>/dev/null </dev/null
   else
     return 1
@@ -298,17 +308,24 @@ INJTEXT
 # ---------------------------------------------------------------------------
 
 deliver_to_agent() {
-  local kind="$1" target="$2" status="$3" cwd="${4:-}"
+  local kind="$1" target="$2" status="$3" cwd="${4:-}" inbox_override="${5:-}"
 
   # Tre identificatori diversi per la stessa entita', da non confondere:
   #   $kind    "pi"        campo agent della agent list = TIPO di agente
   #   $target  "w1:p4"     pane id = unico target accettato dai comandi herdr
   #   $inbox_id "pi@aol_ko3"  id AgentBus = chiave dello stream Redis
   local inbox_id
-  inbox_id=$(resolve_inbox_id "$kind" "$(basename "${cwd:-/}")") || {
-    [[ -n "${AGENTBUS_DEBUG:-}" ]] && log "NOINBOX kind=$kind target=$target cwd=$cwd"
-    return 1
-  }
+  if [[ -n "$inbox_override" ]]; then
+    # Inbox esplicita (alias): usata dal loop per drenare anche le inbox
+    # alternative della stessa entita' (es. claude@aol_ko3_ds verso il pane
+    # claude) che il resolver non troverebbe mai per basename di cwd.
+    inbox_id="$inbox_override"
+  else
+    inbox_id=$(resolve_inbox_id "$kind" "$(basename "${cwd:-/}")") || {
+      [[ -n "${AGENTBUS_DEBUG:-}" ]] && log "NOINBOX kind=$kind target=$target cwd=$cwd"
+      return 1
+    }
+  fi
   [[ -n "${AGENTBUS_DEBUG:-}" ]] && log "INBOX kind=$kind target=$target id=$inbox_id"
 
   local agent="$target"
@@ -380,6 +397,23 @@ run_once() {
     else
       skipped=$((skipped + 1))
     fi
+
+    # Alias di inbox per lo stesso pane: il resolver principale trova l'inbox
+    # dal basename della cwd del pane (es. claude@aol_ko3 per il pane claude su
+    # aol_ko3), quindi le inbox alternative della stessa entita' (es.
+    # claude@aol_ko3_ds, progetto DS) non verrebbero MAI drenate. Formato:
+    # "agent_kind:inbox_id" separate da spazio (AGENTBUS_INBOX_ALIASES).
+    local alias_spec alias_agent alias_inbox
+    alias_spec="${AGENTBUS_INBOX_ALIASES:-claude:claude@aol_ko3_ds}"
+    for spec in $alias_spec; do
+      alias_agent="${spec%%:*}"
+      alias_inbox="${spec#*:}"
+      if [[ "$agent" == "$alias_agent" ]]; then
+        if deliver_to_agent "$agent" "$pane" "$status" "$cwd" "$alias_inbox"; then
+          delivered=$((delivered + 1))
+        fi
+      fi
+    done
   done <<< "$agents_json"
   
   log "CYCLE agents=${agent_count} delivered=${delivered} skipped=${skipped}"

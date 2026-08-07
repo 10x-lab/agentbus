@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# agentbus-redis — runtime-agnostic redis-cli into the agentbus container.
+# agentbus-redis — redis-cli against the active AgentBus endpoint.
 #
 # Replaces `docker exec agentbus-redis redis-cli <ARGS>` with a command that
-# works whether the container runs under docker or podman. Detection order:
-# AGENTBUS_CONTAINER_RUNTIME, then the runtime that runs the container, then the
-# first available binary.
+# targets the shared Redis when it is reachable and falls back to the local
+# container otherwise (docker or podman, auto-detected).
 #
 #   bin/agentbus-redis PING
 #   bin/agentbus-redis ARGREP agentbus:v1:log - + MATCH "error" NOCASE WITHVALUES LIMIT 20
+#   bin/agentbus-redis --endpoint     # show which endpoint is in use
 
 _root="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 while [ "$_root" != "/" ] && [ ! -f "$_root/bin/agentbus-lib.sh" ]; do _root="$(dirname "$_root")"; done
@@ -20,22 +20,34 @@ fi
 . "$_root/bin/agentbus-lib.sh"
 
 case "${1:-}" in
-  -h|--help|help)
+  --help|help)
     cat <<'USAGE'
 Usage: bin/agentbus-redis <redis-cli args...>
-Runs redis-cli inside the agentbus container (docker or podman, auto-detected).
+       bin/agentbus-redis --endpoint
+
+Runs redis-cli against the active AgentBus endpoint: the declared remote Redis
+if one is configured, the local container (docker or podman) otherwise.
+
+Note: -h is passed through to redis-cli (remote host). Use --help for this text.
 
 Environment:
+  AGENTBUS_REDIS_URL          declared endpoint, e.g. redis://host:6379/0
+  AGENTBUS_REDIS_HOST         split form: host (enables the remote endpoint)
+  AGENTBUS_REDIS_PORT_REMOTE  split form: port (default: 6379)
+  AGENTBUS_REDIS_DB           split form: db (default: 0)
+  AGENTBUS_REDIS_PASSWORD     split form: password, if any
+  AGENTBUS_LOCAL_ONLY=1       ignore the declared endpoint, use the container
+  AGENTBUS_FALLBACK_LOCAL=1   fall back to the container if the remote is down
+  AGENTBUS_PROBE_TTL          seconds to cache that probe (default: 60)
   AGENTBUS_CONTAINER_RUNTIME  force docker|podman (or a full path)
   AGENTBUS_CONTAINER          container name (default: agentbus-redis)
+
+Values may also be declared in the repo .env file.
 USAGE
+    exit 0 ;;
+  --endpoint)
+    echo "$(agentbus_endpoint)  ->  $(agentbus_redis_url)"
     exit 0 ;;
 esac
 
-exec_runtime="$(agentbus_runtime)"
-if ! command -v "$exec_runtime" >/dev/null 2>&1; then
-  echo "agentbus-redis: no container runtime found (docker or podman); set AGENTBUS_CONTAINER_RUNTIME" >&2
-  exit 2
-fi
-
-exec "$exec_runtime" exec -i "${AGENTBUS_CONTAINER:-agentbus-redis}" redis-cli "$@"
+agentbus_redis "$@"

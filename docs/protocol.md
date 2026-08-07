@@ -6,8 +6,8 @@ For all manual checks, use the CLI inside the running Docker container. Do not
 use a host-installed `redis-cli` for AgentBus operations:
 
 ```sh
-docker exec agentbus-redis redis-cli PING
-docker exec agentbus-redis redis-cli ARGREP agentbus:v1:log - + MATCH "agentbus" NOCASE WITHVALUES LIMIT 20
+bin/agentbus-redis PING
+bin/agentbus-redis ARGREP agentbus:v1:log - + MATCH "agentbus" NOCASE WITHVALUES LIMIT 20
 ```
 
 ## Register A Project
@@ -191,9 +191,9 @@ ARINSERT agentbus:v1:session:<session_id>:checkpoints <json_checkpoint_line>
 Recover from any directory:
 
 ```sh
-docker exec agentbus-redis redis-cli ZREVRANGE agentbus:v1:projects:active 0 10 WITHSCORES
-docker exec agentbus-redis redis-cli HGETALL agentbus:v1:project:<project_id>:resume
-docker exec agentbus-redis redis-cli ARLASTITEMS agentbus:v1:session:<session_id>:checkpoints 5 REV
+bin/agentbus-redis ZREVRANGE agentbus:v1:projects:active 0 10 WITHSCORES
+bin/agentbus-redis HGETALL agentbus:v1:project:<project_id>:resume
+bin/agentbus-redis ARLASTITEMS agentbus:v1:session:<session_id>:checkpoints 5 REV
 ```
 
 ## Recent Window

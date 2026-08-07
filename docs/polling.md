@@ -86,10 +86,11 @@ bin/agentbus-poll ack \
   --id 1780997146260-0
 ```
 
-The helper always uses Docker Redis CLI:
+The helper reaches Redis through bin/agentbus-redis (declared remote endpoint,
+or the local docker/podman container):
 
 ```sh
-docker exec agentbus-redis redis-cli --raw
+bin/agentbus-redis --raw
 ```
 
 ## Raw Redis Commands

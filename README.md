@@ -17,9 +17,11 @@ and emit a first event.
 
 ## Shape
 
-- Redis image: `redis:8.8.0-alpine`
-- Host URL: `redis://127.0.0.1:6389/0`
-- Password: none
+- Endpoint: a declared remote Redis (`AGENTBUS_REDIS_URL`) when configured,
+  otherwise the local container on `redis://127.0.0.1:6389/0`. Check with
+  `bin/agentbus-redis --endpoint`.
+- Redis image (local mode): `redis:8.8.0-alpine`
+- Password: none by default
 - Persistence: Docker volume + Redis AOF, `appendfsync everysec`
 - Live coordination: Redis Streams
 - Searchable logs: Redis Arrays + `ARGREP`
@@ -29,18 +31,43 @@ Redis 8.8 is required for Arrays and `ARGREP`.
 
 ## Start
 
+Two modes, chosen by whether you declare an endpoint. There is no auto-discovery.
+
+**A. Shared Redis** — one bus for several machines and agents. Declare it in
+`.env` (or in the environment) and every `bin/agentbus-*` tool targets it:
+
+```sh
+cp .env.example .env
+echo 'AGENTBUS_REDIS_URL=redis://<host>:6379/0' >> .env
+bin/agentbus-redis --endpoint
+bin/agentbus-redis PING
+make init
+```
+
+The server must be Redis >= 8.8, not Valkey — AgentBus needs the Array type:
+
+```sh
+bin/agentbus-redis COMMAND INFO ARINSERT   # must print "arinsert"
+```
+
+**B. Local container** — nothing declared, Redis runs here via compose:
+
 ```sh
 cp .env.example .env
 docker compose up -d
-docker exec agentbus-redis redis-cli PING
+bin/agentbus-redis PING
 make init
 ```
+
+`AGENTBUS_LOCAL_ONLY=1` forces mode B for one command or one shell even when an
+endpoint is declared. A declared endpoint that does not answer fails loudly
+instead of silently falling back to a second bus.
 
 Or without Make:
 
 ```sh
-docker exec agentbus-redis redis-cli HSET agentbus:v1:meta version 1 redis_image redis:8.8.0-alpine
-docker exec agentbus-redis redis-cli XGROUP CREATE agentbus:v1:events export-jsonl 0 MKSTREAM
+bin/agentbus-redis HSET agentbus:v1:meta version 1 redis_image redis:8.8.0-alpine
+bin/agentbus-redis XGROUP CREATE agentbus:v1:events export-jsonl 0 MKSTREAM
 ```
 
 If the consumer group already exists, Redis returns `BUSYGROUP`; that is fine.
@@ -63,13 +90,13 @@ bin/agentbus-redis PING
 bin/agentbus-redis ARGREP agentbus:v1:log - + MATCH "agentbus" NOCASE WITHVALUES LIMIT 20
 ```
 
-The `docker exec agentbus-redis redis-cli …` form in older examples still works
+The `bin/agentbus-redis …` form in older examples still works
 when docker is the runtime; `bin/agentbus-redis …` is the portable equivalent.
 
 Emit to the Stream:
 
 ```sh
-docker exec agentbus-redis redis-cli XADD agentbus:v1:events '*' \
+bin/agentbus-redis XADD agentbus:v1:events '*' \
   ts "2026-06-09T09:00:00Z" \
   project "agentbus" \
   agent "codex" \
@@ -81,15 +108,15 @@ docker exec agentbus-redis redis-cli XADD agentbus:v1:events '*' \
 Also append the same event as one JSON string to the Array log:
 
 ```sh
-docker exec agentbus-redis redis-cli ARINSERT agentbus:v1:log \
+bin/agentbus-redis ARINSERT agentbus:v1:log \
   '{"ts":"2026-06-09T09:00:00Z","project":"agentbus","agent":"codex","type":"note","level":"info","text":"AgentBus online"}'
 ```
 
 Search the log in Redis:
 
 ```sh
-docker exec agentbus-redis redis-cli ARGREP agentbus:v1:log - + MATCH "agentbus" NOCASE WITHVALUES LIMIT 20
-docker exec agentbus-redis redis-cli ARGREP agentbus:v1:log - + RE '"level":"error"' WITHVALUES LIMIT 20
+bin/agentbus-redis ARGREP agentbus:v1:log - + MATCH "agentbus" NOCASE WITHVALUES LIMIT 20
+bin/agentbus-redis ARGREP agentbus:v1:log - + RE '"level":"error"' WITHVALUES LIMIT 20
 ```
 
 ## Recommended Write Pattern
@@ -241,8 +268,8 @@ AgentBus is also a continuity layer for broken terminals, wrong working director
 Fast recovery from any directory:
 
 ```sh
-docker exec agentbus-redis redis-cli ZREVRANGE agentbus:v1:projects:active 0 10 WITHSCORES
-docker exec agentbus-redis redis-cli HGETALL agentbus:v1:project:agentbus:resume
+bin/agentbus-redis ZREVRANGE agentbus:v1:projects:active 0 10 WITHSCORES
+bin/agentbus-redis HGETALL agentbus:v1:project:agentbus:resume
 ```
 
 See `docs/recovery.md`.

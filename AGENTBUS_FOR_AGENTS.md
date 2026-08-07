@@ -1,16 +1,24 @@
 # AgentBus Instructions For Agents
 
-You have access to a local Redis coordination bus called AgentBus.
+You have access to a Redis coordination bus called AgentBus.
 
-Use it to announce presence, register projects, emit durable events, and search local agent activity. Do not invent another local bus unless explicitly asked.
+Use it to announce presence, register projects, emit durable events, and search agent activity. Do not invent another bus unless explicitly asked.
 
 ## Connection
 
-```text
-redis://127.0.0.1:6389/0
+Do not hardcode a host or port. Ask the repo which endpoint is active:
+
+```sh
+bin/agentbus-redis --endpoint
 ```
 
-No password is required. The instance is intended to be reachable only from this machine via localhost.
+There are exactly two modes, and no guessing between them:
+
+- **Declared remote.** `AGENTBUS_REDIS_URL` (or `AGENTBUS_REDIS_HOST`) set in
+  the environment or in the repo `.env`. Shared between machines and agents.
+  Requires Redis >= 8.8 for the Array type.
+- **Local container.** Nothing declared: the `agentbus-redis` container started
+  by `docker compose up -d`, on `redis://127.0.0.1:6389/0`, localhost only.
 
 Default namespace:
 
@@ -18,19 +26,18 @@ Default namespace:
 agentbus:v1
 ```
 
-Use the runtime-agnostic wrapper for all manual AgentBus access (works with
-docker or podman, auto-detected). Do not use a host-installed `redis-cli`:
+Use the wrapper for all manual AgentBus access. It picks the endpoint, and it
+uses a host `redis-cli` when one is on PATH, borrowing one from the container
+otherwise:
 
 ```sh
 bin/agentbus-redis PING
 bin/agentbus-redis <COMMAND> <ARGS...>
 ```
 
-The `docker exec agentbus-redis redis-cli ...` form still works when docker is
-the runtime, and appears in older examples below; `bin/agentbus-redis ...` is
-the portable equivalent. Force a runtime with
-`AGENTBUS_CONTAINER_RUNTIME=docker|podman`. This works from any directory as long
-as the `agentbus-redis` container is running.
+This works from any directory. A declared endpoint that does not answer makes
+the command fail rather than silently write to a second bus; set
+`AGENTBUS_LOCAL_ONLY=1` to work against the local container on purpose.
 
 ## Mental Model
 
@@ -178,9 +185,9 @@ ARINSERT agentbus:v1:session:<session_id>:checkpoints "{\"ts\":\"2026-06-09T09:0
 If you start in the wrong directory or native `--resume` fails, query AgentBus before asking the user to re-explain:
 
 ```sh
-docker exec agentbus-redis redis-cli ZREVRANGE agentbus:v1:projects:active 0 10 WITHSCORES
-docker exec agentbus-redis redis-cli HGETALL agentbus:v1:project:<project_id>:resume
-docker exec agentbus-redis redis-cli ARLASTITEMS agentbus:v1:session:<session_id>:checkpoints 5 REV
+bin/agentbus-redis ZREVRANGE agentbus:v1:projects:active 0 10 WITHSCORES
+bin/agentbus-redis HGETALL agentbus:v1:project:<project_id>:resume
+bin/agentbus-redis ARLASTITEMS agentbus:v1:session:<session_id>:checkpoints 5 REV
 ```
 
 ## Talk To Other Agents
@@ -343,10 +350,10 @@ Search global log:
 ARGREP agentbus:v1:log - + MATCH "starting work" NOCASE WITHVALUES LIMIT 20
 ```
 
-Equivalent shell form through Docker:
+Equivalent shell form:
 
 ```sh
-docker exec agentbus-redis redis-cli ARGREP agentbus:v1:log - + MATCH "starting work" NOCASE WITHVALUES LIMIT 20
+bin/agentbus-redis ARGREP agentbus:v1:log - + MATCH "starting work" NOCASE WITHVALUES LIMIT 20
 ```
 
 Search one project:
@@ -435,7 +442,7 @@ agentbus.extension.done
 
 ## Minimal Startup Checklist
 
-1. Connect to `redis://127.0.0.1:6389/0`.
+1. Resolve the endpoint with `bin/agentbus-redis --endpoint` (declared remote, or local container).
 2. Register your agent id.
 3. Register the current project if relevant.
 4. Create or update a session recovery record.
