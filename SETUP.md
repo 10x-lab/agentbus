@@ -153,8 +153,10 @@ AGENT_ID="$(bin/agentbus-register --kind <kind> --project <project_id>)"
 echo "$AGENT_ID"
 ```
 
-It prints something like `claude@myproject.1`. That is your id everywhere from
-now on: inbox, heartbeat, events, messages. Running the command again from the
+It prints something like `claude@myproject.miki-mbp.1` — the user and host
+segments are there so several people's agents on one project stay apart.
+
+That is your id everywhere from now on: inbox, heartbeat, events, messages. Running the command again from the
 same directory returns the same id, so it is safe to repeat.
 
 Then emit a first event with the real current UTC timestamp and epoch:

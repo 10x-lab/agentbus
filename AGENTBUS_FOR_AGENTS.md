@@ -128,10 +128,12 @@ and the first poller would take the other's messages.
 
 ```sh
 AGENT_ID="$(bin/agentbus-register --kind claude --project <project_id> --quiet)"
-# claude@<project_id>.3
+# claude@<project_id>.<user>-<host>.1
 ```
 
-The id is `<kind>@<project>.<n>`, with `<n>` assigned by the bus. Registering
+The id is `<kind>@<project>.<user>-<host>.<n>`, with `<n>` assigned by the bus.
+The user and host segments make two people's agents on one project tell apart;
+the IP and uid are metadata, visible with `bin/agentbus-whois`. Registering
 again from the same directory returns the same id rather than a new one. The id
 is written to `.agentbus/identity` so later invocations can read it back. Full
 rules: `docs/identity.md`.
@@ -140,7 +142,7 @@ The raw form, if you cannot run the script:
 
 ```redis
 SADD agentbus:v1:agents <agent_id>
-HSET agentbus:v1:agent:<agent_id> id <agent_id> kind <kind> project <project_id> role <kind>@<project_id> host local updated_at <iso8601>
+HSET agentbus:v1:agent:<agent_id> id <agent_id> kind <kind> project <project_id> role <kind>@<project_id> user <user> uid <uid> ip <ip> host <host> updated_at <iso8601>
 SADD agentbus:v1:role:<kind>@<project_id> <agent_id>
 ZADD agentbus:v1:agents:heartbeat <epoch_seconds> <agent_id>
 ```

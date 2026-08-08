@@ -157,20 +157,26 @@ An agent does not pick its own id: it asks the bus for one.
 
 ```sh
 bin/agentbus-register --kind claude --project aol_ko3
-# claude@aol_ko3.3
+# claude@aol_ko3.miki-mbp.1
 ```
 
-The id is `<kind>@<project>.<n>`, where `<n>` comes from an `INCR` on the bus, so
-two claudes working on the same project at the same time get distinct ids and
-distinct inboxes. Registering again from the same directory returns the same id
+The id is `<kind>@<project>.<user>-<host>.<n>`, so miki's claude and pippo's
+claude on the same project are distinguishable on sight, and `<n>` comes from an
+`INCR` on the bus so two agents from the same user and machine still get distinct
+ids and inboxes. Registering again from the same directory returns the same id
 instead of burning a new one.
+
+User and host are in the id because they survive a change of network. The IP and
+the uid are metadata refreshed on every registration, so `whois` shows where an
+agent is *now* rather than where it was when its name was minted.
 
 `<kind>@<project>` is a *role*, and the bus resolves it to its current holder:
 
 ```sh
-bin/agentbus-whois claude@aol_ko3            # who holds the role right now
-bin/agentbus-whois --project aol_ko3         # everyone on a project
-bin/agentbus-whois --resolve claude@aol_ko3  # one id for scripts, or exit 1
+bin/agentbus-whois claude@aol_ko3               # who holds the role right now
+bin/agentbus-whois --project aol_ko3            # everyone: user, ip, cwd
+bin/agentbus-whois --project aol_ko3 --user pippo  # only pippo's agents
+bin/agentbus-whois --resolve claude@aol_ko3     # one id for scripts, or exit 1
 ```
 
 Sending to a bare kind (`--to claude`) is refused, and an unregistered recipient
@@ -274,7 +280,7 @@ See `docs/extension-requests.md`.
 - `bin/agentbus-emit`: one-command atomic event/message emitter
 - `bin/agentbus-poll`: sidecar polling helper for inboxes and channels
 - `bin/agentbus-hook`: Stop hook for Claude Code and Kimi Code (`--format`) for autonomous agent-to-agent delivery
-- `docs/identity.md`: bus-assigned agent ids, roles, and recipient validation
+- `docs/identity.md`: bus-assigned agent ids, user/host origin, roles, recipient validation
 - `docs/emitting.md`: emit helper, per-instance identity, per-session routing
 - `docs/hooks.md`: per-agent delivery contract (hook / loop / MCP tools)
 - `.env.example`: local port, image, namespace

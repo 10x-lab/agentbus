@@ -5,7 +5,7 @@ mints one.
 
 ```sh
 bin/agentbus-register --kind claude --project aol_ko3
-# claude@aol_ko3.3
+# claude@aol_ko3.miki-mbp.1
 ```
 
 ## Why the bus assigns it
@@ -28,27 +28,56 @@ only the bus sees all of them.
 ## The id
 
 ```text
-<kind>@<project>.<n>
- │      │         └─ instance number, from INCR on the bus
- │      └─ project slug
- └─ claude, codex, pi, droid, ...
+claude@aol_ko3.miki-mbp.1
+  │       │      │    │  └─ instance number, from INCR on the bus
+  │       │      │    └─ host
+  │       │      └─ user
+  │       └─ project slug
+  └─ kind: claude, codex, pi, droid, ...
 ```
 
-`<kind>@<project>` is the **role**. `<kind>@<project>.<n>` is the **identity**.
-`<n>` comes from `INCR agentbus:v1:seq:agent:<role>`: monotonic, server-side,
-and not guessable by an agent starting cold.
+`<kind>@<project>` is the **role**. The full string is the **identity**.
+`<n>` comes from `INCR agentbus:v1:seq:agent:<role>.<origin>`: monotonic,
+server-side, and not guessable by an agent starting cold.
+
+## Why user and host, and not the IP
+
+The origin segment exists so a human can tell, reading a log line, that
+`claude@aol_ko3.miki-mbp.1` and `claude@aol_ko3.pippo-thinkpad.1` are two
+different people's agents on the same project.
+
+The user name and the host name do that job and survive a change of network.
+An IP does not: a new DHCP lease, a different wifi, a renumbered tunnel, and an
+id built on the address would either mint a new identity — the exact failure
+this scheme exists to prevent — or keep encoding an address that is no longer
+true. An id that lies about where you are is worse than an id that stays quiet
+about it.
+
+So the IP and the uid are **metadata**, written on every registration:
+
+```sh
+$ bin/agentbus-whois --project aol_ko3
+ID                          STATUS  LAST SEEN  USER   IP            CWD
+claude@aol_ko3.miki-mbp.1   active  12s ago    miki   192.0.2.15    /Users/miki/aol_ko3
+claude@aol_ko3.pippo-tp.1   active  4s ago     pippo  192.0.2.31    /home/pippo/aol_ko3
+```
+
+That column is current, because it is refreshed rather than frozen into a name.
+
+`--user <name>` filters the listing to one person's agents.
 
 ## Re-registering does not burn a new number
 
-Registration is idempotent against a fingerprint over kind, project, host, cwd
-and — when the agent has one — its native session id:
+Registration is idempotent against a fingerprint over kind, project, user, uid,
+host, cwd and — when the agent has one — its native session id. The IP is
+deliberately not part of it: changing network must not change who you are.
 
 ```text
 agentbus:v1:claims   HASH  fingerprint -> agent_id
 ```
 
-The same terminal restarting resumes `claude@aol_ko3.3`. A genuinely different
-terminal gets `.4`. Idempotency lives on the bus, not in the agent's memory, so
+The same terminal restarting resumes `claude@aol_ko3.miki-mbp.1`. A genuinely
+different terminal gets `.2`. Idempotency lives on the bus, not in the agent's memory, so
 it survives the agent losing its context — which is the case that matters.
 
 `--force-new` mints a new number and rebinds the fingerprint to it.
@@ -58,8 +87,9 @@ it survives the agent losing its context — which is the case that matters.
 `bin/agentbus-register` writes `.agentbus/identity` in the working directory:
 
 ```sh
-AGENTBUS_AGENT_ID=claude@aol_ko3.3
+AGENTBUS_AGENT_ID=claude@aol_ko3.miki-mbp.1
 AGENTBUS_ROLE=claude@aol_ko3
+AGENTBUS_ORIGIN=miki-mbp
 AGENTBUS_KIND=claude
 AGENTBUS_PROJECT=aol_ko3
 ```
@@ -80,10 +110,11 @@ Roles stay addressable — `--to claude@aol_ko3` is resolved by the bus:
 "Active" means a heartbeat within `--stale` seconds (default 900).
 
 ```sh
-bin/agentbus-whois claude@aol_ko3            # who holds the role
-bin/agentbus-whois --project aol_ko3         # everyone on a project
-bin/agentbus-whois claude@aol_ko3.3          # one agent in full
-bin/agentbus-whois --resolve claude@aol_ko3  # one id for scripts, or exit 1
+bin/agentbus-whois claude@aol_ko3               # who holds the role
+bin/agentbus-whois --project aol_ko3            # everyone on a project
+bin/agentbus-whois --project aol_ko3 --user pippo  # only pippo's agents
+bin/agentbus-whois claude@aol_ko3.miki-mbp.1    # one agent in full
+bin/agentbus-whois --resolve claude@aol_ko3     # one id for scripts, or exit 1
 ```
 
 ## Bare ids are not addresses
@@ -111,7 +142,7 @@ bin/agentbus-emit message --to newagent --create    # escape hatch
 For migration, `agentbus:v1:aliases` maps an old address to a canonical one:
 
 ```sh
-bin/agentbus-redis HSET agentbus:v1:aliases claude@aol_ko3_ds claude@aol_ko3.3
+bin/agentbus-redis HSET agentbus:v1:aliases claude@aol_ko3_ds claude@aol_ko3.miki-mbp.1
 ```
 
 An aliased send is rewritten and reported on stderr, so existing senders keep
@@ -121,12 +152,13 @@ working while they are updated.
 
 ```text
 agentbus:v1:agents                      SET of canonical ids
-agentbus:v1:agent:{id}                  HASH id kind project role cwd host status
-                                             fingerprint session inbox started_at updated_at
+agentbus:v1:agent:{id}                  HASH id kind project role origin user uid ip
+                                             cwd host status fingerprint session
+                                             inbox started_at updated_at
 agentbus:v1:agents:heartbeat            ZSET id scored by last_seen epoch
 agentbus:v1:role:{kind}@{project}       SET of ids holding that role
 agentbus:v1:claims                      HASH fingerprint -> id
-agentbus:v1:seq:agent:{kind}@{project}  counter behind the instance number
+agentbus:v1:seq:agent:{role}.{origin}   counter behind the instance number
 agentbus:v1:aliases                     HASH old_address -> canonical id
 ```
 
@@ -146,3 +178,15 @@ Ids already in `agentbus:v1:agents` keep working as recipients: an exact match
 is accepted as-is. They have no role set, so they cannot be reached by role
 until they re-register. Bare ids among them — `claude`, `pi`, `codex` — remain
 readable but are no longer valid destinations.
+
+## Portability
+
+`id -un`, `id -u` and `hostname` behave the same on Linux, macOS, WSL and Git
+Bash, so the origin is computed identically everywhere the shell scripts run.
+The IP probe tries `ip route get`, then `route` with `ipconfig getifaddr`, then
+a Python UDP socket, and falls back to `0.0.0.0` — it never blocks and never
+sends a packet.
+
+Segments are lowercased and reduced to `[a-z0-9_-]`, so a host called
+`Anya's MacBook` becomes `anya-s-macbook` and an id stays parseable on `@`
+and `.`.

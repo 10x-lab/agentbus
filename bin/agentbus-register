@@ -3,10 +3,16 @@ set -euo pipefail
 
 # agentbus-register: get a canonical agent id from the bus.
 #
-# The id is <kind>@<project>.<n>, and the bus mints it — the agent does not
-# choose it. <n> comes from INCR on a per-role counter, so two agents of the
-# same kind working on the same project at the same time get distinct ids
-# (claude@aol_ko3.3 and claude@aol_ko3.4) and therefore distinct inboxes.
+# The id is <kind>@<project>.<user>-<host>.<n>, and the bus mints it — the agent
+# does not choose it. The origin segment says whose agent it is and where it
+# runs, so miki's claude and pippo's claude on the same project are told apart
+# at a glance; <n> comes from INCR on a per-origin counter, so two agents from
+# the same user, machine and project still get distinct ids and inboxes.
+#
+# The origin is user + host on purpose. Both survive a change of network. The
+# IP and the uid are recorded as metadata and refreshed on every registration,
+# so whois always shows where the agent is now — which is exactly what an IP
+# baked into an id would stop being the day the address changes.
 #
 # Re-registering from the same place returns the SAME id instead of burning a
 # new one. "The same place" is a fingerprint over kind, project, host, cwd and
@@ -22,6 +28,7 @@ namespace="${AGENTBUS_NS:-agentbus:v1}"
 kind=""
 project=""
 cwd=""
+user=""
 host=""
 session=""
 status="active"
@@ -43,6 +50,7 @@ Required:
 
 Optional:
   --cwd <path>        Working directory. Default: current directory.
+  --user <name>       Owning user. Default: id -un.
   --host <name>       Host name. Default: hostname -s.
   --session <id>      Native session id, if the agent has one. Part of the
                       fingerprint: two sessions in the same directory then get
@@ -56,11 +64,12 @@ Optional:
 
 Keys written:
   <ns>:agents                      SET of canonical ids
-  <ns>:agent:<id>                  HASH id kind project role cwd host status ...
+  <ns>:agent:<id>                  HASH id kind project role user uid ip cwd
+                                        host status fingerprint ...
   <ns>:agents:heartbeat            ZSET id -> epoch
   <ns>:role:<kind>@<project>       SET of ids currently holding that role
   <ns>:claims                      HASH fingerprint -> id
-  <ns>:seq:agent:<kind>@<project>  counter behind <n>
+  <ns>:seq:agent:<role>.<origin>   counter behind <n>
 
 Resolve a role to its current holder with bin/agentbus-whois.
 USAGE
@@ -85,6 +94,7 @@ while (($#)); do
     --kind) kind="${2:-}"; shift 2 ;;
     --project) project="${2:-}"; shift 2 ;;
     --cwd) cwd="${2:-}"; shift 2 ;;
+    --user) user="${2:-}"; shift 2 ;;
     --host) host="${2:-}"; shift 2 ;;
     --session) session="${2:-}"; shift 2 ;;
     --status) status="${2:-}"; shift 2 ;;
@@ -109,11 +119,53 @@ case "$kind" in
   *@*|*.*|*" "*) die "--kind must not contain '@', '.' or spaces: $kind" ;;
 esac
 case "$project" in
-  *@*|*" "*) die "--project must not contain '@' or spaces: $project" ;;
+  *@*|*.*|*" "*) die "--project must not contain '@', '.' or spaces: $project" ;;
 esac
 
 cwd="${cwd:-$PWD}"
-host="${host:-$(hostname -s 2>/dev/null || echo local)}"
+
+# Sanitize a segment for use inside an id: an id is parsed on @ and . , so
+# neither may appear, and lowercase keeps addresses easy to type.
+_seg() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9_-' '-' \
+    | sed -e 's/-\{2,\}/-/g' -e 's/^-//' -e 's/-$//' | cut -c1-24
+}
+
+# id -un works on Linux, macOS, WSL and Git Bash alike.
+user="${user:-$(id -un 2>/dev/null || echo "${USER:-${LOGNAME:-${USERNAME:-unknown}}}")}"
+host="${host:-$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo local)}"
+uid="$(id -u 2>/dev/null || echo 0)"
+
+user_seg="$(_seg "$user")"; [ -n "$user_seg" ] || user_seg="unknown"
+host_seg="$(_seg "$host")"; [ -n "$host_seg" ] || host_seg="local"
+origin="${user_seg}-${host_seg}"
+
+# Primary IP: metadata only, never part of the id or the fingerprint. The UDP
+# "connect" picks a route without sending anything.
+_primary_ip() {
+  local ip="" iface
+  if command -v ip >/dev/null 2>&1; then
+    ip="$(ip route get 1.1.1.1 2>/dev/null | sed -n 's/.*src \([0-9.]*\).*/\1/p' | head -1)"
+  fi
+  if [ -z "$ip" ] && command -v route >/dev/null 2>&1; then
+    iface="$(route -n get 1.1.1.1 2>/dev/null | sed -n 's/.*interface: *//p' | head -1)"
+    if [ -n "$iface" ] && command -v ipconfig >/dev/null 2>&1; then
+      ip="$(ipconfig getifaddr "$iface" 2>/dev/null)"
+    fi
+  fi
+  if [ -z "$ip" ] && command -v python3 >/dev/null 2>&1; then
+    ip="$(python3 -c "import socket
+s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+try:
+    s.connect(('1.1.1.1',80)); print(s.getsockname()[0])
+except Exception:
+    pass
+finally:
+    s.close()" 2>/dev/null)"
+  fi
+  printf '%s' "${ip:-0.0.0.0}"
+}
+ip_addr="$(_primary_ip)"
 
 role="${kind}@${project}"
 ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -127,11 +179,15 @@ _hash() {
     cksum | tr -d ' \n' | cut -c1-16
   fi
 }
-fingerprint="$(printf '%s\n%s\n%s\n%s\n%s' "$kind" "$project" "$host" "$cwd" "$session" | _hash)"
+# The IP is deliberately absent: keying identity on it would mint a new id
+# every time the machine changes network.
+fingerprint="$(printf '%s\n%s\n%s\n%s\n%s\n%s\n%s' \
+  "$kind" "$project" "$user_seg" "$uid" "$host_seg" "$cwd" "$session" | _hash)"
 
 # KEYS: 1 claims 2 seq 3 agents 4 heartbeat 5 roleset
 # ARGV: 1 fingerprint 2 role 3 kind 4 project 5 cwd 6 host 7 ts 8 epoch
 #       9 namespace 10 force_new 11 status 12 goal 13 session
+#       14 origin 15 user 16 uid 17 ip
 lua='
 local id = false
 if ARGV[10] ~= "1" then
@@ -140,7 +196,7 @@ end
 local minted = "0"
 if not id then
   local n = redis.call("INCR", KEYS[2])
-  id = ARGV[2] .. "." .. n
+  id = ARGV[2] .. "." .. ARGV[14] .. "." .. n
   minted = "1"
 end
 redis.call("HSET", KEYS[1], ARGV[1], id)
@@ -151,6 +207,7 @@ redis.call("ZADD", KEYS[4], ARGV[8], id)
 local h = ARGV[9] .. ":agent:" .. id
 redis.call("HSET", h,
   "id", id, "kind", ARGV[3], "project", ARGV[4], "role", ARGV[2],
+  "origin", ARGV[14], "user", ARGV[15], "uid", ARGV[16], "ip", ARGV[17],
   "cwd", ARGV[5], "host", ARGV[6], "status", ARGV[11],
   "fingerprint", ARGV[1], "session", ARGV[13],
   "inbox", ARGV[9] .. ":agent:" .. id .. ":inbox",
@@ -165,10 +222,11 @@ return {id, minted}
 '
 
 out="$(redis EVAL "$lua" 5 \
-  "${namespace}:claims" "${namespace}:seq:agent:${role}" "${namespace}:agents" \
+  "${namespace}:claims" "${namespace}:seq:agent:${role}.${origin}" "${namespace}:agents" \
   "${namespace}:agents:heartbeat" "${namespace}:role:${role}" \
   "$fingerprint" "$role" "$kind" "$project" "$cwd" "$host" "$ts" "$epoch" \
-  "$namespace" "$force_new" "$status" "$goal" "$session")"
+  "$namespace" "$force_new" "$status" "$goal" "$session" \
+  "$origin" "$user" "$uid" "$ip_addr")"
 
 agent_id="$(printf '%s\n' "$out" | sed -n '1p')"
 minted="$(printf '%s\n' "$out" | sed -n '2p')"
@@ -185,6 +243,7 @@ if ((write_identity)); then
       echo "# Written by bin/agentbus-register. The id is assigned by the bus."
       echo "AGENTBUS_AGENT_ID=$agent_id"
       echo "AGENTBUS_ROLE=$role"
+      echo "AGENTBUS_ORIGIN=$origin"
       echo "AGENTBUS_KIND=$kind"
       echo "AGENTBUS_PROJECT=$project"
     } > "$cwd/.agentbus/identity" 2>/dev/null || true
@@ -194,8 +253,8 @@ fi
 echo "$agent_id"
 if ((!quiet)); then
   if [[ "$minted" == "1" ]]; then
-    echo "agentbus-register: minted $agent_id (role $role, new instance)" >&2
+    echo "agentbus-register: minted $agent_id (role $role, user $user@$host, ip $ip_addr)" >&2
   else
-    echo "agentbus-register: recovered $agent_id (role $role, same fingerprint)" >&2
+    echo "agentbus-register: recovered $agent_id (role $role, user $user@$host, ip $ip_addr)" >&2
   fi
 fi

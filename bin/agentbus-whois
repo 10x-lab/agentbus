@@ -8,7 +8,10 @@ set -euo pipefail
 # current holders and shows enough (cwd, host, last seen) to pick the right one.
 #
 #   bin/agentbus-whois claude@aol_ko3          list the holders of a role
-#   bin/agentbus-whois claude@aol_ko3.3        describe one agent
+#
+# The id carries user and host; the IP and uid are metadata refreshed on every
+# registration, so what you read here is where the agent is now.
+#   bin/agentbus-whois claude@aol_ko3.miki-mbp.1  describe one agent
 #   bin/agentbus-whois --project aol_ko3       every agent on a project
 #   bin/agentbus-whois --resolve claude@aol_ko3  print one id, or fail loudly
 
@@ -16,6 +19,7 @@ namespace="${AGENTBUS_NS:-agentbus:v1}"
 
 query=""
 kind=""
+user=""
 project=""
 stale="${AGENTBUS_STALE_AFTER:-900}"
 show_all=0
@@ -31,6 +35,7 @@ Usage:
 Options:
   --project <id>   Restrict to / query a project.
   --kind <kind>    Restrict to one kind (claude, codex, pi, ...).
+  --user <name>    Restrict to agents owned by one user.
   --stale <sec>    Seconds without a heartbeat before an agent counts as
                    stale. Default: 900.        [AGENTBUS_STALE_AFTER]
   --all            Include stale agents in the listing.
@@ -63,6 +68,7 @@ while (($#)); do
   case "$1" in
     --project) project="${2:-}"; shift 2 ;;
     --kind) kind="${2:-}"; shift 2 ;;
+    --user) user="${2:-}"; shift 2 ;;
     --stale) stale="${2:-}"; shift 2 ;;
     --all) show_all=1; shift ;;
     --resolve) resolve=1; shift ;;
@@ -106,9 +112,9 @@ _describe() {
     age=-1
   fi
   if [ "$age" -ge 0 ] && [ "$age" -le "$stale" ]; then mark="active"; else mark="stale"; fi
-  printf '%s\t%s\t%s\t%s\t%s\n' \
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
     "$id" "$mark" "$( [ "$age" -ge 0 ] && echo "${age}s ago" || echo "never" )" \
-    "$(_field "$id" host)" "$(_field "$id" cwd)"
+    "$(_field "$id" user)" "$(_field "$id" ip)" "$(_field "$id" cwd)"
 }
 
 _is_active() {
@@ -165,7 +171,7 @@ fi
 # ---------------------------------------------------------------------------
 # Listing / description.
 # ---------------------------------------------------------------------------
-header() { printf '%s\t%s\t%s\t%s\t%s\n' "ID" "STATUS" "LAST SEEN" "HOST" "CWD"; }
+header() { printf '%s\t%s\t%s\t%s\t%s\t%s\n' "ID" "STATUS" "LAST SEEN" "USER" "IP" "CWD"; }
 
 if [ -n "$query" ]; then
   # A concrete id, if the bus knows it and it is not itself a role.
@@ -211,6 +217,7 @@ for id in "${members[@]}"; do
   [ -n "$k" ] || k="${id%%@*}"
   [ "$p" = "$project" ] || continue
   [ -z "$kind" ] || [ "$k" = "$kind" ] || continue
+  [ -z "$user" ] || [ "$(_field "$id" user)" = "$user" ] || continue
   ((show_all)) || _is_active "$id" || continue
   _describe "$id"
 done
