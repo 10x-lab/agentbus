@@ -24,6 +24,7 @@ project=""
 stale="${AGENTBUS_STALE_AFTER:-900}"
 show_all=0
 resolve=0
+strict=0
 
 usage() {
   cat <<'USAGE'
@@ -40,8 +41,13 @@ Options:
                    stale. Default: 900.        [AGENTBUS_STALE_AFTER]
   --all            Include stale agents in the listing.
   --resolve        Print exactly one agent id on stdout and nothing else.
-                   Exits 1 with an explanation if the role has no active
-                   holder, or more than one. Meant for scripts.
+                   Exits 1 with an explanation if the role is held by more
+                   than one active agent. If nobody answered recently but the
+                   role has exactly one known holder, that id is used and a
+                   note is printed on stderr: inboxes are durable, so the
+                   message waits rather than being lost. Meant for scripts.
+  --strict         With --resolve, never fall back to a stale holder: a role
+                   with no recent heartbeat is an error.
 
 Exit codes:
   0  resolved / found
@@ -72,6 +78,7 @@ while (($#)); do
     --stale) stale="${2:-}"; shift 2 ;;
     --all) show_all=1; shift ;;
     --resolve) resolve=1; shift ;;
+    --strict) strict=1; shift ;;
     -h|--help|help) usage; exit 0 ;;
     -*) die "unknown argument: $1" ;;
     *) query="$1"; shift ;;
@@ -154,10 +161,23 @@ if ((resolve)); then
     exit 0
   fi
   if [ "${#active[@]}" -eq 0 ]; then
+    # One known holder and no ambiguity: a silent heartbeat is not evidence
+    # that the agent is gone, and refusing here sends the caller back to
+    # guessing an address — the failure this whole scheme exists to prevent.
+    # The message still lands in a durable inbox the agent reads when it
+    # returns. With two or more candidates there is a real choice to make, so
+    # keep failing loudly.
+    if [ "${#all[@]}" -eq 1 ] && ((!strict)); then
+      echo "agentbus-whois: role '$query' has no holder seen in the last ${stale}s;" \
+           "using the only known holder '${all[0]}' (its inbox is durable)." >&2
+      echo "${all[0]}"
+      exit 0
+    fi
     {
       echo "agentbus-whois: role '$query' has no holder seen in the last ${stale}s."
       echo "Last known holders:"
       for id in "${all[@]}"; do _describe "$id"; done
+      ((strict)) && echo "(--strict: not falling back to a stale holder)"
     } >&2
     exit 1
   fi

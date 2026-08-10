@@ -41,6 +41,9 @@ Subcommands:
   stop      Stop-hook handler. Reads stdin (the hook payload, ignored) and
             blocks the stop when new messages exist (claude: block decision
             JSON on stdout, exit 0; kimi: reason on stderr, exit 2).
+            With --id it also refreshes the agent heartbeat on every turn,
+            whether the hook is enabled or not, so the agent does not go
+            stale (and unreachable by role) while it is plainly working.
   on/off    Enable or disable the hook for this (effective) agent id.
             Without --instance it sets the agent-level default, which applies
             to every instance of that agent that has no per-instance key.
@@ -200,13 +203,28 @@ JSON
       sess_cursor="${namespace}:hook:${label}:cursor:session"
     fi
 
+    # The stop hook fires on every turn, so it is the one place that reliably
+    # knows the agent is still alive. Without this the heartbeat only moves at
+    # registration, and after --stale seconds whois reports the agent stale and
+    # role resolution starts failing on an agent that is plainly working.
+    beat_id=""
+    [[ -n "$agent_id" ]] && beat_id="$agent_id"
+    epoch="$(date -u +%s)"
+    ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
     # KEYS: 1 enabled 2 sharedInbox 3 sharedCursor 4 instInbox 5 instCursor
-    #       6 sessInbox 7 sessCursor 8 agentEnabled
-    # ARGV: 1 label 2 format
+    #       6 sessInbox 7 sessCursor 8 agentEnabled 9 heartbeat
+    # ARGV: 1 label 2 format 3 beatId 4 epoch 5 ts 6 namespace
     # Enabled when the per-label key is "1", or when it is unset and the
     # agent-level key (set with `on --agent <id>` without --instance) is "1".
     # A per-label "0" always wins over the agent-level default.
     lua='
+      -- Beat first, and outside the enabled gate: liveness is not a feature of
+      -- the messaging hook, it is a fact about this agent being here.
+      if ARGV[3] ~= "" then
+        redis.call("ZADD", KEYS[9], ARGV[4], ARGV[3])
+        redis.call("HSET", ARGV[6] .. ":agent:" .. ARGV[3], "updated_at", ARGV[5])
+      end
       local en = redis.call("GET", KEYS[1])
       if en ~= "1" then
         if en == false and redis.call("GET", KEYS[8]) == "1" then
@@ -258,11 +276,11 @@ JSON
       return cjson.encode({decision = "block", reason = reason})
     '
 
-    out="$(redis EVAL "$lua" 8 \
+    out="$(redis EVAL "$lua" 9 \
       "$enabled_key" "$shared_inbox" "$shared_cursor" \
       "$inst_inbox" "$inst_cursor" "$sess_inbox" "$sess_cursor" \
-      "$agent_enabled_key" \
-      "$label" "$format")"
+      "$agent_enabled_key" "${namespace}:agents:heartbeat" \
+      "$label" "$format" "$beat_id" "$epoch" "$ts" "$namespace")"
 
     if [[ -n "$out" ]]; then
       if [[ "$format" == "kimi" ]]; then

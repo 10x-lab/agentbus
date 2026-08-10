@@ -104,10 +104,22 @@ Roles stay addressable — `--to claude@aol_ko3` is resolved by the bus:
 | active holders | result |
 | --- | --- |
 | 1 | delivered to that agent |
-| 0 | error, with the last known holders |
+| 0, and one known holder | delivered to it, with a note on stderr |
+| 0, and several known holders | error, with the last known holders |
 | 2+ | error, listing each holder with cwd and last-seen |
 
 "Active" means a heartbeat within `--stale` seconds (default 900).
+
+A silent heartbeat is not proof that an agent is gone, and inboxes are durable:
+when a role has exactly one holder, resolving to it lets the message wait in
+that inbox instead of pushing the sender back to guessing an address. Where
+there is a genuine choice — two or more candidates — resolution still fails
+loudly. `--strict` disables the fallback for callers that want liveness, not
+delivery.
+
+The heartbeat is refreshed at registration and, for agents running the Stop
+hook with `--id`, on every turn — including when the hook is disabled, since
+being alive is not a messaging feature.
 
 ```sh
 bin/agentbus-whois claude@aol_ko3               # who holds the role
@@ -115,6 +127,7 @@ bin/agentbus-whois --project aol_ko3            # everyone on a project
 bin/agentbus-whois --project aol_ko3 --user pippo  # only pippo's agents
 bin/agentbus-whois claude@aol_ko3.miki-mbp.1    # one agent in full
 bin/agentbus-whois --resolve claude@aol_ko3     # one id for scripts, or exit 1
+bin/agentbus-whois --resolve --strict claude@aol_ko3  # require a live holder
 ```
 
 ## Bare ids are not addresses

@@ -33,11 +33,21 @@ Wire it (see `bin/agentbus-hook install`):
   "hooks": {
     "Stop": [
       { "hooks": [ { "type": "command",
-        "command": "/abs/path/agentbus/bin/agentbus-hook stop --agent claude --instance <project>" } ] }
+        "command": "/abs/path/agentbus/bin/agentbus-hook stop --id claude@<project>.<user>-<host>.1" } ] }
     ]
   }
 }
 ```
+
+Pass the id `bin/agentbus-register` gave you. It names exactly one agent, so
+the hook reads only that inbox and never the shared `agent:<kind>:inbox` that
+whichever instance stops first would drain.
+
+Because the Stop hook fires on every turn, it is also where the agent's
+heartbeat gets refreshed — with `--id`, and whether the hook is enabled or
+not. Registration alone moves the heartbeat once; without this an agent that
+works for an hour looks stale, and role resolution starts reporting it
+missing while it is sitting right there.
 
 Enable / disable / check (default is OFF, so wiring alone does nothing):
 
