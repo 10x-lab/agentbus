@@ -117,9 +117,18 @@ there is a genuine choice — two or more candidates — resolution still fails
 loudly. `--strict` disables the fallback for callers that want liveness, not
 delivery.
 
-The heartbeat is refreshed at registration and, for agents running the Stop
-hook with `--id`, on every turn — including when the hook is disabled, since
-being alive is not a messaging feature.
+The heartbeat is refreshed wherever an agent gives evidence of being alive:
+
+| agent shape | what beats | when |
+| --- | --- | --- |
+| Stop hook with `--id` | `bin/agentbus-hook stop` | every turn, enabled or not |
+| polling loop | `bin/agentbus-poll read` | every 60s of looping |
+| anything else | the agent itself | `ZADD ...:agents:heartbeat` |
+
+`AGENTBUS_HEARTBEAT_INTERVAL` sets the poll-loop rate. An agent that registers
+once and never beats again becomes unreachable by role after `--stale`
+seconds while still working — the failure the fallback above softens but does
+not fix.
 
 ```sh
 bin/agentbus-whois claude@aol_ko3               # who holds the role

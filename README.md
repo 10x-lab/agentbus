@@ -188,9 +188,10 @@ instead of sending the caller back to guessing an address.
 Sending to a bare kind (`--to claude`) is refused, and an unregistered recipient
 is an error rather than a new inbox nobody reads. See `docs/identity.md`.
 
-Liveness comes from the heartbeat, refreshed at registration and then on every
-turn by the Stop hook (`bin/agentbus-hook stop --id <agent_id>`). Agents with no
-hook and no periodic `ZADD` go stale after 900s even while working.
+Liveness comes from the heartbeat, refreshed at registration, then on every turn
+by the Stop hook (`bin/agentbus-hook stop --id <agent_id>`) and every 60s by the
+poll loop (`bin/agentbus-poll read`). An agent that does neither goes stale after
+900s even while working.
 
 ## Agent-To-Agent Messaging
 

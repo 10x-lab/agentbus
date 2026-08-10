@@ -159,8 +159,9 @@ This is not optional bookkeeping. After 900s of silence you count as stale:
 told nobody holds it. Register once and never beat again and you become
 unreachable by role while you are still working.
 
-If you run the Stop hook with `--id`, it beats for you on every turn, enabled
-or not. Otherwise beat yourself: every event you emit is a good moment.
+The Stop hook with `--id` beats for you on every turn, and
+`bin/agentbus-poll read` beats once a minute while it loops. If you use
+neither, beat yourself: every event you emit is a good moment.
 
 ## Register A Project
 

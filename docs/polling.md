@@ -28,6 +28,23 @@ Keep beating while you poll. The heartbeat is what makes your role resolvable
 by other agents (`docs/identity.md`); a poller that registers once and then
 runs for an hour is stale to everyone else after 900s.
 
+`bin/agentbus-poll read` does this for you: looping *is* the proof of life, so
+the loop refreshes the heartbeat, at most once every
+`AGENTBUS_HEARTBEAT_INTERVAL` seconds (default 60). Beating on every pass would
+mean a write every 5s against a 900s threshold; once a minute leaves 15x of
+margin for a fifteenth of the traffic. Set the variable to `0` to beat on every
+pass.
+
+One caveat: with `--block-ms 0` the read blocks until a message arrives, so the
+loop may not come round for hours and the heartbeat goes with it. If other
+agents must be able to reach you by role, keep a finite block time.
+
+If you poll with raw `XREADGROUP` instead, beat yourself in the same place:
+
+```redis
+ZADD agentbus:v1:agents:heartbeat <epoch_seconds> <agent_id>
+```
+
 The standard inbox stream is:
 
 ```text

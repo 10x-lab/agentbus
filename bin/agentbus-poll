@@ -15,6 +15,7 @@ group=""
 stream=""
 ids=()
 channels=()
+beat_every="${AGENTBUS_HEARTBEAT_INTERVAL:-60}"
 
 usage() {
   cat <<'USAGE'
@@ -35,14 +36,25 @@ Options:
                       pending messages survive across poll runs).
   --group <name>      Redis consumer group. Default: agentbus-poll:<agent_id>.
   --count <n>         Max messages per read. Default: 20.
-  --block-ms <n>      XREADGROUP block time. Default: 5000. Use 0 to block forever.
+  --block-ms <n>      XREADGROUP block time. Default: 5000. Use 0 to block
+                      forever — but then the loop only wakes when a message
+                      arrives, so the heartbeat below can lag arbitrarily.
   --once              Read once and exit.
   --pending           Read this consumer's pending entries instead of new entries.
   --stream <key>      Stream key for ack.
   --id <stream_id>    Stream id to ack. Can be repeated.
 
+Heartbeat:
+  `read` refreshes the agent heartbeat while it loops, at most once every
+  AGENTBUS_HEARTBEAT_INTERVAL seconds (default 60). Polling is itself proof
+  the agent is alive, and without it the agent goes stale after 900s and
+  becomes unreachable by role. See docs/identity.md.
+
 Environment:
   AGENTBUS_NS         Redis key namespace. Default: agentbus:v1.
+  AGENTBUS_HEARTBEAT_INTERVAL
+                      Seconds between heartbeats in the read loop. Default 60,
+                      0 to beat on every pass.
 
 Endpoint resolution goes through bin/agentbus-lib.sh: the declared remote Redis
 (AGENTBUS_REDIS_URL) when configured, the local docker/podman container
@@ -148,6 +160,25 @@ done
 group="${group:-agentbus-poll:${agent}}"
 consumer="${consumer:-${agent}:poller}"
 
+# A poller that is looping is alive, and nothing else says so on its behalf:
+# without a Stop hook the heartbeat is only written once, at registration, and
+# after AGENTBUS_STALE_AFTER (900s) whois reports the agent stale and its role
+# stops resolving — while it sits there with the inbox open.
+#
+# Throttled, because the read loop wakes every --block-ms (5s by default) and a
+# beat per wake buys nothing against a 900s threshold. Once a minute leaves 15x
+# of margin. Set AGENTBUS_HEARTBEAT_INTERVAL=0 to beat on every pass.
+last_beat=0
+beat() {
+  local now
+  now="$(date -u +%s)"
+  (( now - last_beat >= beat_every )) || return 0
+  last_beat="$now"
+  redis ZADD "${namespace}:agents:heartbeat" "$now" "$agent" >/dev/null 2>&1 || true
+  redis HSET "${namespace}:agent:${agent}" updated_at \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >/dev/null 2>&1 || true
+}
+
 case "$cmd" in
   read)
     build_streams
@@ -166,6 +197,7 @@ case "$cmd" in
 
     echo "agentbus-poll: agent=$agent group=$group consumer=$consumer streams=${streams[*]}" >&2
     while true; do
+      beat
       redis XREADGROUP GROUP "$group" "$consumer" COUNT "$count" BLOCK "$block_ms" STREAMS "${streams[@]}" "${read_ids[@]}"
       [[ "$once" == true ]] && break
     done
