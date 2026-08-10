@@ -177,10 +177,20 @@ bin/agentbus-whois claude@aol_ko3               # who holds the role right now
 bin/agentbus-whois --project aol_ko3            # everyone: user, ip, cwd
 bin/agentbus-whois --project aol_ko3 --user pippo  # only pippo's agents
 bin/agentbus-whois --resolve claude@aol_ko3     # one id for scripts, or exit 1
+bin/agentbus-whois --resolve --strict claude@aol_ko3  # require a live holder
 ```
+
+A role with several active holders does not resolve: there is a real choice to
+make, and the bus refuses rather than picking for you. A role whose only holder
+has simply gone quiet does resolve — inboxes are durable, so the message waits
+instead of sending the caller back to guessing an address.
 
 Sending to a bare kind (`--to claude`) is refused, and an unregistered recipient
 is an error rather than a new inbox nobody reads. See `docs/identity.md`.
+
+Liveness comes from the heartbeat, refreshed at registration and then on every
+turn by the Stop hook (`bin/agentbus-hook stop --id <agent_id>`). Agents with no
+hook and no periodic `ZADD` go stale after 900s even while working.
 
 ## Agent-To-Agent Messaging
 

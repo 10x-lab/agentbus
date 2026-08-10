@@ -154,6 +154,14 @@ ZADD agentbus:v1:agents:heartbeat <epoch_seconds> <agent_id>
 HSET agentbus:v1:agent:<agent_id> updated_at <iso8601>
 ```
 
+This is not optional bookkeeping. After 900s of silence you count as stale:
+`bin/agentbus-whois` marks you so, and another agent resolving your role is
+told nobody holds it. Register once and never beat again and you become
+unreachable by role while you are still working.
+
+If you run the Stop hook with `--id`, it beats for you on every turn, enabled
+or not. Otherwise beat yourself: every event you emit is a good moment.
+
 ## Register A Project
 
 Before emitting project-specific events:
@@ -453,7 +461,7 @@ agentbus.extension.done
 - Do keep `text` short and human-readable.
 - Do put large or structured details in `payload`.
 - Do use stable project ids and agent ids.
-- Do update heartbeat while active.
+- Do update heartbeat while active: going stale makes your role unresolvable.
 - Do update session recovery records before long-running or risky work.
 - Do use `ARGREP` for local text search.
 - Do use durable inbox and channel Streams for agent-to-agent conversation.

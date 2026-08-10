@@ -24,6 +24,10 @@ On startup or before meaningful work, an agent should:
 4. Poll relevant project channels.
 5. Acknowledge messages only after they have been handled.
 
+Keep beating while you poll. The heartbeat is what makes your role resolvable
+by other agents (`docs/identity.md`); a poller that registers once and then
+runs for an hour is stale to everyone else after 900s.
+
 The standard inbox stream is:
 
 ```text
