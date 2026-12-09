@@ -163,8 +163,8 @@ bin/agentbus-register --kind claude --project aol_ko3
 The id is `<kind>@<project>.<user>-<host>.<n>`, so miki's claude and pippo's
 claude on the same project are distinguishable on sight, and `<n>` comes from an
 `INCR` on the bus so two agents from the same user and machine still get distinct
-ids and inboxes. Registering again from the same directory returns the same id
-instead of burning a new one.
+ids and inboxes. Registering again from the same directory and session returns the
+same id instead of burning a new one; two sessions in one directory get two ids.
 
 User and host are in the id because they survive a change of network. The IP and
 the uid are metadata refreshed on every registration, so `whois` shows where an

@@ -16,12 +16,18 @@ set -euo pipefail
 #
 # Re-registering from the same place returns the SAME id instead of burning a
 # new one. "The same place" is a fingerprint over kind, project, host, cwd and
-# (when available) the agent's native session id, stored in a claims hash. A
-# terminal that restarts resumes its id; a genuinely new terminal gets the next
-# one. Idempotency lives on the bus, not in the agent's memory.
+# the session, stored in a claims hash. Idempotency lives on the bus, not in the
+# agent's memory.
 #
-# The id is also written to .agentbus/identity in the working directory so the
-# next invocation, hook, or script can read it back without asking the bus.
+# The session is what separates two agents in ONE directory. It is detected from
+# the environment (see detect_session) because an agent that has to be told to
+# pass it will not: without it both agents hash to the same fingerprint, get the
+# same id, and drain each other's inbox.
+#
+# The id is also written to .agentbus/identity in the working directory, unless
+# that file belongs to another agent that is still alive. With several agents in
+# one directory the file cannot speak for all of them: re-run this script to
+# recover your own id.
 
 namespace="${AGENTBUS_NS:-agentbus:v1}"
 
@@ -31,6 +37,8 @@ cwd=""
 user=""
 host=""
 session=""
+session_source=""
+stale="${AGENTBUS_STALE:-900}"
 status="active"
 goal=""
 force_new=0
@@ -52,9 +60,11 @@ Optional:
   --cwd <path>        Working directory. Default: current directory.
   --user <name>       Owning user. Default: id -un.
   --host <name>       Host name. Default: hostname -s.
-  --session <id>      Native session id, if the agent has one. Part of the
-                      fingerprint: two sessions in the same directory then get
-                      two ids instead of sharing one inbox.
+  --session <id>      Session id. Part of the fingerprint: two sessions in the
+                      same directory get two ids instead of sharing one inbox.
+                      Default, first one set: AGENTBUS_SESSION,
+                      CLAUDE_CODE_SESSION_ID, HERDR_PANE_ID, TMUX_PANE.
+                      Pass --session "" for one id per directory.
   --status <s>        active|paused|blocked|done|abandoned. Default: active.
   --goal <s>          Short goal, stored on the agent hash.
   --force-new         Mint a new id even if this fingerprint already claimed
@@ -96,7 +106,7 @@ while (($#)); do
     --cwd) cwd="${2:-}"; shift 2 ;;
     --user) user="${2:-}"; shift 2 ;;
     --host) host="${2:-}"; shift 2 ;;
-    --session) session="${2:-}"; shift 2 ;;
+    --session) session="${2:-}"; session_source="--session"; shift 2 ;;
     --status) status="${2:-}"; shift 2 ;;
     --goal) goal="${2:-}"; shift 2 ;;
     --force-new) force_new=1; shift ;;
@@ -123,6 +133,20 @@ case "$project" in
 esac
 
 cwd="${cwd:-$PWD}"
+
+# The agent's own session id comes first: it is unique and survives a resume.
+# Pane ids are the fallback for agents that expose none.
+detect_session() {
+  local var
+  for var in AGENTBUS_SESSION CLAUDE_CODE_SESSION_ID HERDR_PANE_ID TMUX_PANE; do
+    if [[ -n "${!var:-}" ]]; then
+      session="${!var}"
+      session_source="$var"
+      return 0
+    fi
+  done
+}
+[[ -n "$session_source" ]] || detect_session
 
 # Sanitize a segment for use inside an id: an id is parsed on @ and . , so
 # neither may appear, and lowercase keeps addresses easy to type.
@@ -171,7 +195,7 @@ role="${kind}@${project}"
 ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 epoch="$(date -u +%s)"
 
-# Fingerprint: same kind + project + host + cwd + native session == same agent.
+# Fingerprint: same kind + project + host + cwd + session == same agent.
 _hash() {
   if command -v shasum >/dev/null 2>&1; then
     shasum -a 256 | cut -c1-16
@@ -181,8 +205,11 @@ _hash() {
 }
 # The IP is deliberately absent: keying identity on it would mint a new id
 # every time the machine changes network.
-fingerprint="$(printf '%s\n%s\n%s\n%s\n%s\n%s\n%s' \
-  "$kind" "$project" "$user_seg" "$uid" "$host_seg" "$cwd" "$session" | _hash)"
+_fingerprint() {
+  printf '%s\n%s\n%s\n%s\n%s\n%s\n%s' \
+    "$kind" "$project" "$user_seg" "$uid" "$host_seg" "$cwd" "$1" | _hash
+}
+fingerprint="$(_fingerprint "$session")"
 
 # KEYS: 1 claims 2 seq 3 agents 4 heartbeat 5 roleset
 # ARGV: 1 fingerprint 2 role 3 kind 4 project 5 cwd 6 host 7 ts 8 epoch
@@ -237,6 +264,28 @@ minted="$(printf '%s\n' "$out" | sed -n '2p')"
 # not lost: without a group, XREADGROUP from > only sees what arrives later.
 redis XGROUP CREATE "${namespace}:agent:${agent_id}:inbox" "agentbus-poll:${agent_id}" 0 MKSTREAM >/dev/null 2>&1 || true
 
+# An id claimed here without a session may be ours from before sessions were
+# detected, or another agent's. We cannot tell, so we do not take it over; we say
+# it exists, because its inbox may still hold messages.
+sessionless_id=""
+if [[ "$minted" == "1" && -n "$session" ]]; then
+  sessionless_id="$(redis HGET "${namespace}:claims" "$(_fingerprint "")" 2>/dev/null || true)"
+fi
+
+# Do not clobber the identity file of another agent that is still alive.
+identity_owner=""
+if ((write_identity)) && [[ -f "$cwd/.agentbus/identity" ]]; then
+  prev_id="$(sed -n 's/^AGENTBUS_AGENT_ID=//p' "$cwd/.agentbus/identity" 2>/dev/null | head -1)"
+  if [[ -n "$prev_id" && "$prev_id" != "$agent_id" ]]; then
+    beat="$(redis ZSCORE "${namespace}:agents:heartbeat" "$prev_id" 2>/dev/null || true)"
+    beat="${beat%%.*}"
+    if [[ "$beat" =~ ^[0-9]+$ ]] && ((epoch - beat <= stale)); then
+      identity_owner="$prev_id"
+      write_identity=0
+    fi
+  fi
+fi
+
 if ((write_identity)); then
   if mkdir -p "$cwd/.agentbus" 2>/dev/null; then
     {
@@ -256,5 +305,14 @@ if ((!quiet)); then
     echo "agentbus-register: minted $agent_id (role $role, user $user@$host, ip $ip_addr)" >&2
   else
     echo "agentbus-register: recovered $agent_id (role $role, user $user@$host, ip $ip_addr)" >&2
+  fi
+  if [[ -z "$session" ]]; then
+    echo "agentbus-register: no session detected; another $kind in $cwd would share this id. Pass --session <id>." >&2
+  fi
+  if [[ -n "$sessionless_id" ]]; then
+    echo "agentbus-register: $sessionless_id was registered here without a session; its inbox may hold unread messages." >&2
+  fi
+  if [[ -n "$identity_owner" ]]; then
+    echo "agentbus-register: .agentbus/identity belongs to $identity_owner, still alive; left as is. Your id is $agent_id." >&2
   fi
 fi

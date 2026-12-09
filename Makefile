@@ -22,7 +22,7 @@ COMPOSE := $(shell if [ "$(RT)" = podman ] && command -v podman-compose >/dev/nu
 # stay on compose: they manage the local container, not the bus.
 REDIS := bin/agentbus-redis
 
-.PHONY: up down restart logs ping cli endpoint init smoke info runtime emit poll poll-maintainer poll-pending
+.PHONY: up down restart logs ping cli endpoint init smoke test info runtime emit poll poll-maintainer poll-pending
 
 up:
 	$(COMPOSE) up -d
@@ -38,6 +38,10 @@ logs:
 
 ping:
 	$(REDIS) PING
+
+# Runs on a throwaway local Redis, never on the declared bus.
+test:
+	test/register-identity.sh
 
 cli:
 	$(REDIS)
