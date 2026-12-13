@@ -69,16 +69,47 @@ That column is current, because it is refreshed rather than frozen into a name.
 ## Re-registering does not burn a new number
 
 Registration is idempotent against a fingerprint over kind, project, user, uid,
-host, cwd and — when the agent has one — its native session id. The IP is
-deliberately not part of it: changing network must not change who you are.
+host, cwd and session. The IP is deliberately not part of it: changing network
+must not change who you are.
 
 ```text
 agentbus:v1:claims   HASH  fingerprint -> agent_id
 ```
 
-The same terminal restarting resumes `claude@aol_ko3.miki-mbp.1`. A genuinely
-different terminal gets `.2`. Idempotency lives on the bus, not in the agent's memory, so
-it survives the agent losing its context — which is the case that matters.
+The same session registering again, after a compaction or a resume, recovers
+`claude@aol_ko3.miki-mbp.1`. Another session gets `.2`, even in the same
+directory. Idempotency lives on the bus, not in the agent's memory, so it
+survives the agent losing its context — which is the case that matters.
+
+## Two agents in one directory
+
+The session is the only thing that tells them apart, so `agentbus-register`
+detects it instead of relying on the agent to pass it. The first of these that
+is set wins:
+
+| source | set by |
+| --- | --- |
+| `--session <id>` | the caller |
+| `AGENTBUS_SESSION` | the caller |
+| `CLAUDE_CODE_SESSION_ID` | Claude Code |
+| `HERDR_PANE_ID` | herdr |
+| `TMUX_PANE` | tmux |
+
+This was optional at first, and it failed the way optional things do. On
+2026-09-22 a helper registered from the same checkout as its coordinator,
+without `--session`, and was given the coordinator's id and inbox.
+
+With no session at all, identity falls back to one id per directory, and
+registration says so on stderr. `--session ""` asks for that on purpose.
+
+A brand new session in the same terminal is a new agent with a new number. The
+old id keeps its inbox, and stops being an active holder once its heartbeat goes
+stale. Subagents that inherit their parent's session share its id: give them
+`--session` if they need their own inbox.
+
+An id claimed before sessions were detected is not taken over, because it may
+belong to an agent that is still running. Registration names it on stderr, so
+its inbox can be checked.
 
 `--force-new` mints a new number and rebinds the fingerprint to it.
 
@@ -93,6 +124,11 @@ AGENTBUS_ORIGIN=miki-mbp
 AGENTBUS_KIND=claude
 AGENTBUS_PROJECT=aol_ko3
 ```
+
+The file holds one id, so it cannot speak for several agents in one directory. A
+second agent does not overwrite it while the first is alive (heartbeat within
+900 seconds, or `AGENTBUS_STALE`). Keep your id from the command's output, or
+run `agentbus-register` again to recover it.
 
 Add `.agentbus/` to the project `.gitignore`: the id belongs to one checkout on
 one machine, not to the repository.

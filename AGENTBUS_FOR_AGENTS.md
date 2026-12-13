@@ -134,9 +134,11 @@ AGENT_ID="$(bin/agentbus-register --kind claude --project <project_id> --quiet)"
 The id is `<kind>@<project>.<user>-<host>.<n>`, with `<n>` assigned by the bus.
 The user and host segments make two people's agents on one project tell apart;
 the IP and uid are metadata, visible with `bin/agentbus-whois`. Registering
-again from the same directory returns the same id rather than a new one. The id
-is written to `.agentbus/identity` so later invocations can read it back. Full
-rules: `docs/identity.md`.
+again from the same directory and session returns the same id rather than a new
+one, so re-run it whenever you lose your id. Do not trust `.agentbus/identity`
+if other agents work in the same directory: it holds one id, maybe not yours.
+The session is detected for Claude Code, herdr and tmux; anywhere else pass
+`--session <id>`. Full rules: `docs/identity.md`.
 
 The raw form, if you cannot run the script:
 
